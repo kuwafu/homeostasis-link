@@ -45,6 +45,9 @@ pub enum ProtoError {
     #[error("invalid UTF-8 string in message field")]
     InvalidUtf8,
 
+    #[error("invalid RFC 4648 Base64 payload")]
+    InvalidBase64,
+
     #[error("invalid field length: expected {expected}, got {actual}")]
     InvalidLength { expected: usize, actual: usize },
 

@@ -2,6 +2,7 @@
 
 pub mod batch;
 pub mod catchup;
+pub mod clipboard;
 pub mod error;
 pub mod escape;
 pub mod fallback;
@@ -13,6 +14,9 @@ pub mod terminal;
 
 pub use batch::{BATCH_WINDOW, MAX_BATCH_BYTES, OutputBatcher, utf8_complete_prefix_len};
 pub use catchup::CatchupQueryFilter;
+pub use clipboard::{
+    ClipboardError, Osc52Reassembler, text_to_cf_unicodetext, write_clipboard_text,
+};
 pub use error::ClientError;
 pub use escape::{EscapeFilter, EscapeOutcome};
 pub use fallback::{

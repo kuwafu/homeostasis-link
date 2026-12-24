@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hsl_proto::{
-    CertPin, DisconnectReason, FRAME_HEADER_LEN, Frame, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION,
-    SecretBytes, SecretKey32, Stream1Message, StreamId, VersionAck, VersionHello,
-    build_pinned_client_config, encode_frame, sign_challenge,
+    CertPin, DisconnectReason, FRAME_HEADER_LEN, Frame, MAX_FRAME_PAYLOAD_LEN, Osc52Demux,
+    Osc52Event, PROTOCOL_VERSION, SecretBytes, SecretKey32, Stream1Message, Stream2Message,
+    StreamId, VersionAck, VersionHello, build_pinned_client_config, encode_frame, sign_challenge,
 };
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -16,6 +16,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::batch::OutputBatcher;
 use crate::catchup::CatchupQueryFilter;
+use crate::clipboard::{Osc52Reassembler, write_clipboard_text};
 use crate::error::ClientError;
 use crate::escape::{EscapeFilter, EscapeOutcome};
 use crate::health::{
@@ -466,6 +467,8 @@ where
 
     let mut ctrl_seq: u64 = 0;
     let mut batcher = OutputBatcher::new();
+    let mut client_osc52_guard = Osc52Demux::new();
+    let mut osc52_reassembler = Osc52Reassembler::new();
     let mut last_size = get_size();
     let mut catchup_complete = !is_reconnect;
 
@@ -504,10 +507,18 @@ where
                         last_traffic = Instant::now();
                         match Stream1Message::decode(&frame.payload)? {
                             Stream1Message::PtyOutput { is_catchup, data, .. } => {
+                                // Client-side second line of defense: strip any OSC 52 Read(?)
+                                // (raw or tmux-DCS-wrapped) and never pass raw OSC 52 to terminal.
+                                let guarded = client_osc52_guard.feed(&data, Instant::now());
+                                for ev in guarded.events {
+                                    if matches!(ev, Osc52Event::ReadBlocked) {
+                                        eprintln!("hsl: warning: blocked OSC 52 Read(?) on Stream 1");
+                                    }
+                                }
                                 if is_catchup && !catchup_filter.is_active() {
                                     catchup_filter.set_active(true);
                                 }
-                                let filtered = catchup_filter.filter(&data);
+                                let filtered = catchup_filter.filter(&guarded.passthrough);
                                 if let Some(chunk) = batcher.push(&filtered, Instant::now()) {
                                     write_out(&chunk)?;
                                 }
@@ -558,6 +569,25 @@ where
                                 return Ok(StepOutcome::Disconnected(reason));
                             }
                             _ => {}
+                        }
+                    }
+                    Some(frame) if frame.stream == StreamId::Clipboard => {
+                        last_traffic = Instant::now();
+                        match Stream2Message::decode(&frame.payload) {
+                            Ok(s2_msg) => match osc52_reassembler.feed(s2_msg) {
+                                Ok(Some(text)) => {
+                                    if let Err(err) = write_clipboard_text(&text) {
+                                        eprintln!("hsl: warning: {err}");
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    eprintln!("hsl: warning: {err}");
+                                }
+                            },
+                            Err(err) => {
+                                eprintln!("hsl: warning: invalid Stream 2 message: {err}");
+                            }
                         }
                     }
                     Some(_) => {}

@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hsl_proto::{
-    DisconnectReason, PROTOCOL_VERSION, Stream1Message, StreamId, VersionAck, VersionHello,
-    negotiate_version,
+    DEFAULT_OSC52_TIMEOUT, DisconnectReason, OSC52_CHUNK_MAX_BYTES, Osc52AbortReason, Osc52Demux,
+    Osc52Event, PROTOCOL_VERSION, Stream1Message, Stream2Message, StreamId, VersionAck,
+    VersionHello, encode_frame, negotiate_version,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -15,12 +16,19 @@ use crate::error::ServerError;
 use crate::kitty::KittyTracker;
 use crate::pty::{PtyLaunch, PtySession};
 use crate::ringbuf::{OutputRingBuffer, ReadChunk};
-use crate::tcp::{read_frame_io, write_frame_io};
+use crate::tcp::{TcpFrameTxQueue, read_frame_io, write_frame_io};
 
 const MAX_PTY_CHUNK_BYTES: usize = 32 * 1024;
 
+/// Bounded Stream 2 queue capacity (1024 * 16 KiB = 16 MiB max buffered per live connection).
+pub const OSC52_CHANNEL_CAP: usize = 1024;
+
 /// Persistent PTY + 32 MiB ring buffer + sequence state surviving across reconnects
 /// and QUIC -> TLS-TCP transport switches.
+///
+/// Enforces the strict serial pipeline:
+/// `PTY Master -> Osc52Demux -> OutputRingBuffer -> Stream 1`
+/// (with extracted OSC 52 Writes routed unidirectionally to Stream 2 only while attached).
 pub struct LiveSessionRuntime {
     pub session_id: u64,
     pub pty: Arc<PtySession>,
@@ -29,12 +37,16 @@ pub struct LiveSessionRuntime {
     pub kitty: Arc<Mutex<KittyTracker>>,
     pub last_applied_input_seq: AtomicU64,
     pub sent_cursor: AtomicU64,
+    pub next_transfer_id: AtomicU64,
+    /// Active bounded Stream 2 sink while attached; `None` while detached (drops OSC 52 writes).
+    osc52_tx: Arc<Mutex<Option<mpsc::Sender<Stream2Message>>>>,
     pub exit_rx: watch::Receiver<Option<i32>>,
     reader_task: tokio::task::JoinHandle<()>,
 }
 
 impl LiveSessionRuntime {
-    /// Spawn a new persistent PTY session with its background reader feeding the 32 MiB ring buffer.
+    /// Spawn a new persistent PTY session feeding the strict serial
+    /// `PTY -> Osc52Demux -> OutputRingBuffer` pipeline.
     pub fn spawn(session_id: u64, launch: &PtyLaunch) -> Result<Arc<Self>, ServerError> {
         let pty = Arc::new(PtySession::spawn(launch, 80, 24)?);
         let master = pty.master_handle();
@@ -43,22 +55,47 @@ impl LiveSessionRuntime {
         let kitty = Arc::new(Mutex::new(KittyTracker::new()));
         let (exit_tx, exit_rx) = watch::channel::<Option<i32>>(None);
 
+        let rt_ref: Arc<Mutex<Option<mpsc::Sender<Stream2Message>>>> = Arc::new(Mutex::new(None));
+        let transfer_counter = Arc::new(AtomicU64::new(1));
+
         let reader_master = Arc::clone(&master);
         let reader_ring = Arc::clone(&ring);
         let reader_notify = Arc::clone(&notify);
         let reader_pty = Arc::clone(&pty);
+        let reader_osc52 = Arc::clone(&rt_ref);
+        let reader_tid = Arc::clone(&transfer_counter);
         let reader_task = tokio::spawn(async move {
             let mut buf = vec![0u8; 16 * 1024];
+            let mut demux = Osc52Demux::new();
             loop {
-                match PtySession::read(&reader_master, &mut buf).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if let Ok(mut rb) = reader_ring.lock() {
-                            rb.push(&buf[..n]);
+                tokio::select! {
+                    read_res = PtySession::read(&reader_master, &mut buf) => {
+                        match read_res {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let demux_out = demux.feed(&buf[..n], Instant::now());
+                                if !demux_out.passthrough.is_empty() {
+                                    if let Ok(mut rb) = reader_ring.lock() {
+                                        rb.push(&demux_out.passthrough);
+                                    }
+                                    reader_notify.notify_waiters();
+                                }
+                                for event in demux_out.events {
+                                    dispatch_osc52_event(
+                                        event,
+                                        &reader_osc52,
+                                        &reader_tid,
+                                    );
+                                }
+                            }
+                            Err(_) => break,
                         }
-                        reader_notify.notify_waiters();
                     }
-                    Err(_) => break,
+                    () = tokio::time::sleep(Duration::from_millis(500)) => {
+                        if let Some(ev) = demux.flush_if_timed_out(Instant::now(), DEFAULT_OSC52_TIMEOUT) {
+                            dispatch_osc52_event(ev, &reader_osc52, &reader_tid);
+                        }
+                    }
                 }
             }
             let code = tokio::task::spawn_blocking(move || reader_pty.reap_after_eio())
@@ -76,9 +113,27 @@ impl LiveSessionRuntime {
             kitty,
             last_applied_input_seq: AtomicU64::new(0),
             sent_cursor: AtomicU64::new(0),
+            next_transfer_id: AtomicU64::new(1),
+            osc52_tx: rt_ref,
             exit_rx,
             reader_task,
         }))
+    }
+
+    /// Attach a bounded Stream 2 receiver for the duration of an active client connection.
+    pub fn attach_osc52_sink(&self, tx: mpsc::Sender<Stream2Message>) {
+        *self
+            .osc52_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
+    }
+
+    /// Detach the Stream 2 sink so OSC 52 writes during disconnect are dropped immediately.
+    pub fn detach_osc52_sink(&self) {
+        *self
+            .osc52_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Forcefully terminate the underlying PTY process group.
@@ -96,13 +151,94 @@ impl LiveSessionRuntime {
     }
 }
 
-/// Handle a Phase 3 authenticated stream over either QUIC or TLS-over-TCP.
-///
-/// Strictly enforces:
-/// 1. Protocol version negotiation
-/// 2. Token auth OR challenge-response reconnect auth (`reconnect_key` + `conn_seq`)
-/// 3. `IS_CATCHUP` delta resend + `CatchupEnd`
-/// 4. Only then applies `TIOCSWINSZ` resize frames
+/// Chunk an OSC 52 Base64 payload into `<= 16 KiB` Stream 2 messages.
+pub fn chunk_osc52_write(transfer_id: u64, payload: &[u8]) -> Vec<Stream2Message> {
+    let total_len = payload.len() as u32;
+    if payload.is_empty() {
+        return vec![Stream2Message::Osc52Chunk {
+            transfer_id,
+            offset: 0,
+            total_len: 0,
+            data: Vec::new(),
+        }];
+    }
+    let mut chunks = Vec::with_capacity(payload.len().div_ceil(OSC52_CHUNK_MAX_BYTES));
+    let mut offset: usize = 0;
+    while offset < payload.len() {
+        let end = (offset + OSC52_CHUNK_MAX_BYTES).min(payload.len());
+        chunks.push(Stream2Message::Osc52Chunk {
+            transfer_id,
+            offset: offset as u32,
+            total_len,
+            data: payload[offset..end].to_vec(),
+        });
+        offset = end;
+    }
+    chunks
+}
+
+fn dispatch_osc52_event(
+    event: Osc52Event,
+    sink: &Mutex<Option<mpsc::Sender<Stream2Message>>>,
+    tid_counter: &AtomicU64,
+) {
+    match event {
+        Osc52Event::Write { payload } => {
+            let guard = sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(tx) = guard.as_ref() {
+                let tid = tid_counter.fetch_add(1, Ordering::Relaxed);
+                for msg in chunk_osc52_write(tid, &payload) {
+                    if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(msg) {
+                        eprintln!(
+                            "hsl-server: warning: Stream 2 queue full; aborting OSC 52 transfer {tid}"
+                        );
+                        let _ = tx.try_send(Stream2Message::Osc52Abort {
+                            transfer_id: tid,
+                            reason: Osc52AbortReason::SizeLimitExceeded,
+                        });
+                        break;
+                    }
+                }
+            }
+            // Detached: intentionally drop without buffering so old copies never overwrite later.
+        }
+        Osc52Event::WriteOverflow { max_bytes } => {
+            eprintln!(
+                "hsl-server: warning: OSC 52 write exceeded limit ({max_bytes} bytes); aborted"
+            );
+            let guard = sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(tx) = guard.as_ref() {
+                let tid = tid_counter.fetch_add(1, Ordering::Relaxed);
+                let _ = tx.try_send(Stream2Message::Osc52Abort {
+                    transfer_id: tid,
+                    reason: Osc52AbortReason::SizeLimitExceeded,
+                });
+            }
+        }
+        Osc52Event::ReadBlocked => {
+            eprintln!("hsl-server: warning: blocked OSC 52 Read(?) query at PTY boundary");
+        }
+        Osc52Event::TruncatedWarning => {
+            eprintln!("hsl-server: warning: dropped unterminated OSC 52 sequence and recovered");
+            let guard = sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(tx) = guard.as_ref() {
+                let tid = tid_counter.fetch_add(1, Ordering::Relaxed);
+                let _ = tx.try_send(Stream2Message::Osc52Abort {
+                    transfer_id: tid,
+                    reason: Osc52AbortReason::MissingTerminator,
+                });
+            }
+        }
+    }
+}
+
+/// Handle a Phase 3/4 authenticated stream over either QUIC or TLS-over-TCP.
 pub async fn handle_stream_session<R, W>(
     mut reader: R,
     mut writer: W,
@@ -115,7 +251,6 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    // Stage 1: Version negotiation + authentication under strict auth timeout.
     let auth_outcome = tokio::time::timeout(
         auth_timeout,
         negotiate_and_authenticate(&mut reader, &mut writer, &state, peer_ip, &launch),
@@ -285,8 +420,6 @@ where
             conn_seq,
             ..
         } => {
-            // Reconnect challenge flow:
-            // Client initiates reconnect request -> Server issues fresh nonce -> Client replies with proof.
             let nonce = state
                 .auth
                 .lock()
@@ -375,15 +508,10 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let mut ctrl_seq: u64 = 0;
+    let mut cursor = runtime.sent_cursor.load(Ordering::SeqCst);
 
     // Stage 2 (strict order): IS_CATCHUP delta resend + CatchupEnd BEFORE any TIOCSWINSZ.
-    let mut cursor = if is_reconnect {
-        // Start from the oldest retained byte or previous cursor so client receives clean catchup.
-        runtime.sent_cursor.load(Ordering::SeqCst)
-    } else {
-        runtime.sent_cursor.load(Ordering::SeqCst)
-    };
-
+    // Because Osc52Demux runs BEFORE OutputRingBuffer, catchup contains zero OSC 52 bytes.
     if is_reconnect {
         let target_head = runtime.head_seq();
         while cursor < target_head {
@@ -439,7 +567,6 @@ where
         write_frame_io(&mut writer, StreamId::Primary, &end.encode()?).await?;
         runtime.sent_cursor.store(cursor, Ordering::SeqCst);
 
-        // Re-sync Kitty mode if push was observed previously.
         let kitty_active = runtime
             .kitty
             .lock()
@@ -455,16 +582,18 @@ where
         }
     }
 
-    // Channel for uplink -> writer control replies (InputAck, KeepalivePong).
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<Stream1Message>();
+    let (osc52_tx, mut osc52_rx) = mpsc::channel::<Stream2Message>(OSC52_CHANNEL_CAP);
+    runtime.attach_osc52_sink(osc52_tx);
 
-    // Stage 3: Live downlink + uplink relay (TIOCSWINSZ is only accepted now, after CatchupEnd).
+    // Stage 3: Priority-interleaved downlink (Stream 1 always drains before one Stream 2 chunk).
     let dl_rt = Arc::clone(&runtime);
     let mut exit_rx = runtime.exit_rx.clone();
     let mut writer_task = tokio::spawn(async move {
+        let mut tx_queue = TcpFrameTxQueue::new();
         loop {
             while let Ok(msg) = ctrl_rx.try_recv() {
-                write_frame_io(&mut writer, StreamId::Primary, &msg.encode()?).await?;
+                tx_queue.enqueue_primary(encode_frame(StreamId::Primary, &msg.encode()?)?);
             }
 
             let chunk = {
@@ -474,12 +603,10 @@ where
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 rb.read_from(cursor, MAX_PTY_CHUNK_BYTES)
             };
-
             match chunk {
                 ReadChunk::Data { seq, data } => {
                     cursor = seq + data.len() as u64;
                     dl_rt.sent_cursor.store(cursor, Ordering::SeqCst);
-
                     let kitty_change = dl_rt
                         .kitty
                         .lock()
@@ -488,15 +615,14 @@ where
                     if let Some(active) = kitty_change {
                         ctrl_seq += 1;
                         let kmsg = Stream1Message::KittyModePush { ctrl_seq, active };
-                        write_frame_io(&mut writer, StreamId::Primary, &kmsg.encode()?).await?;
+                        tx_queue.enqueue_primary(encode_frame(StreamId::Primary, &kmsg.encode()?)?);
                     }
-
                     let msg = Stream1Message::PtyOutput {
                         seq,
                         is_catchup: false,
                         data,
                     };
-                    write_frame_io(&mut writer, StreamId::Primary, &msg.encode()?).await?;
+                    tx_queue.enqueue_primary(encode_frame(StreamId::Primary, &msg.encode()?)?);
                 }
                 ReadChunk::Gap {
                     next_seq,
@@ -512,43 +638,60 @@ where
                         dropped_bytes,
                         is_catchup: false,
                     };
-                    write_frame_io(&mut writer, StreamId::Primary, &gap.encode()?).await?;
+                    tx_queue.enqueue_primary(encode_frame(StreamId::Primary, &gap.encode()?)?);
                     let reset = Stream1Message::PtyOutput {
                         seq: next_seq,
                         is_catchup: false,
                         data: recovery_prefix.to_vec(),
                     };
-                    write_frame_io(&mut writer, StreamId::Primary, &reset.encode()?).await?;
+                    tx_queue.enqueue_primary(encode_frame(StreamId::Primary, &reset.encode()?)?);
                 }
-                ReadChunk::Empty => {
-                    let exited_code = *exit_rx.borrow();
-                    if let Some(exit_code) = exited_code {
-                        ctrl_seq += 1;
-                        let exited = Stream1Message::SessionExited {
-                            ctrl_seq,
-                            exit_code,
-                        };
-                        let _ =
-                            write_frame_io(&mut writer, StreamId::Primary, &exited.encode()?).await;
-                        return Ok::<(), ServerError>(());
-                    }
-                    tokio::select! {
-                        maybe_ctrl = ctrl_rx.recv() => {
-                            if let Some(msg) = maybe_ctrl {
-                                write_frame_io(&mut writer, StreamId::Primary, &msg.encode()?).await?;
-                            }
-                        }
-                        kick = &mut kick_rx => {
-                            let reason = kick.unwrap_or(DisconnectReason::ReplacedByNewClient);
-                            ctrl_seq += 1;
-                            let dc = Stream1Message::Disconnect { ctrl_seq, reason };
-                            let _ = write_frame_io(&mut writer, StreamId::Primary, &dc.encode()?).await;
-                            return Err(ServerError::AuthRejected(reason));
-                        }
-                        () = dl_rt.notify.notified() => {}
-                        _ = exit_rx.changed() => {}
+                ReadChunk::Empty => {}
+            }
+
+            // Enqueue at most one pending Stream 2 chunk if available.
+            if let Ok(s2) = osc52_rx.try_recv() {
+                tx_queue.enqueue_secondary(encode_frame(StreamId::Clipboard, &s2.encode()?)?);
+            }
+
+            // Drain Stream 1 first; insert one Stream 2 chunk only when Stream 1 is empty.
+            if let Some(frame_bytes) = tx_queue.pop_next(true) {
+                writer.write_all(&frame_bytes).await?;
+                writer.flush().await?;
+                continue;
+            }
+
+            let exited_code = *exit_rx.borrow();
+            if let Some(exit_code) = exited_code {
+                ctrl_seq += 1;
+                let exited = Stream1Message::SessionExited {
+                    ctrl_seq,
+                    exit_code,
+                };
+                let _ = write_frame_io(&mut writer, StreamId::Primary, &exited.encode()?).await;
+                return Ok::<(), ServerError>(());
+            }
+
+            tokio::select! {
+                maybe_ctrl = ctrl_rx.recv() => {
+                    if let Some(msg) = maybe_ctrl {
+                        tx_queue.enqueue_primary(encode_frame(StreamId::Primary, &msg.encode()?)?);
                     }
                 }
+                maybe_s2 = osc52_rx.recv() => {
+                    if let Some(s2) = maybe_s2 {
+                        tx_queue.enqueue_secondary(encode_frame(StreamId::Clipboard, &s2.encode()?)?);
+                    }
+                }
+                kick = &mut kick_rx => {
+                    let reason = kick.unwrap_or(DisconnectReason::ReplacedByNewClient);
+                    ctrl_seq += 1;
+                    let dc = Stream1Message::Disconnect { ctrl_seq, reason };
+                    let _ = write_frame_io(&mut writer, StreamId::Primary, &dc.encode()?).await;
+                    return Err(ServerError::AuthRejected(reason));
+                }
+                () = dl_rt.notify.notified() => {}
+                _ = exit_rx.changed() => {}
             }
         }
     });
@@ -574,7 +717,6 @@ where
                             last_applied_input_seq: input_seq,
                         });
                     } else {
-                        // Duplicate/replayed input_seq: DO NOT apply twice; re-send ACK.
                         let _ = ctrl_tx.send(Stream1Message::InputAck {
                             last_applied_input_seq: prev,
                         });
@@ -593,7 +735,7 @@ where
         Ok::<(), ServerError>(())
     });
 
-    tokio::select! {
+    let res = tokio::select! {
         res = &mut writer_task => {
             uplink_task.abort();
             res.unwrap_or_else(|_| Ok(()))
@@ -602,5 +744,7 @@ where
             writer_task.abort();
             res.unwrap_or_else(|_| Ok(()))
         }
-    }
+    };
+    runtime.detach_osc52_sink();
+    res
 }

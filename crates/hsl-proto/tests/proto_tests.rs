@@ -4,12 +4,12 @@ use std::sync::Arc;
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use hsl_proto::{
-    CertPin, DisconnectReason, FRAME_HEADER_LEN, HSL_ALPN, MAX_FRAME_PAYLOAD_LEN, MAX_OSC52_BYTES,
-    OSC52_CHUNK_MAX_BYTES, Osc52AbortReason, PROTOCOL_MAGIC, PROTOCOL_VERSION,
-    PinnedServerCertVerifier, ProtoError, SecretBytes, SecretKey32, Stream1Message, Stream2Message,
-    StreamId, VersionAck, VersionHello, build_pinned_client_config, configure_server_alpn,
-    decode_frame_from_slice, encode_frame, negotiate_version, read_frame, sign_challenge,
-    verify_challenge, write_frame,
+    CertPin, DisconnectReason, FRAME_HEADER_LEN, HSL_ALPN, MAX_FRAME_PAYLOAD_LEN,
+    MAX_OSC52_WIRE_BYTES, OSC52_CHUNK_MAX_BYTES, Osc52AbortReason, PROTOCOL_MAGIC,
+    PROTOCOL_VERSION, PinnedServerCertVerifier, ProtoError, SecretBytes, SecretKey32,
+    Stream1Message, Stream2Message, StreamId, VersionAck, VersionHello, build_pinned_client_config,
+    configure_server_alpn, decode_frame_from_slice, encode_frame, negotiate_version, read_frame,
+    sign_challenge, verify_challenge, write_frame,
 };
 use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
@@ -402,11 +402,11 @@ fn stream1_and_stream2_roundtrip_and_limits() {
         abort
     );
 
-    // Total size over limit rejected.
+    // Total size over wire Base64 limit rejected.
     let over_total = Stream2Message::Osc52Chunk {
         transfer_id: 1,
         offset: 0,
-        total_len: MAX_OSC52_BYTES + 1,
+        total_len: hsl_proto::MAX_OSC52_WIRE_BYTES + 1,
         data: vec![b'A'],
     };
     assert!(matches!(
@@ -418,7 +418,7 @@ fn stream1_and_stream2_roundtrip_and_limits() {
     let over_chunk = Stream2Message::Osc52Chunk {
         transfer_id: 1,
         offset: 0,
-        total_len: MAX_OSC52_BYTES,
+        total_len: MAX_OSC52_WIRE_BYTES,
         data: vec![b'A'; OSC52_CHUNK_MAX_BYTES + 1],
     };
     assert!(matches!(

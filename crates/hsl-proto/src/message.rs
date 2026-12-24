@@ -3,8 +3,11 @@ use crate::error::ProtoError;
 use crate::framing::MAX_FRAME_PAYLOAD_LEN;
 use crate::secret::{PROOF_LEN, RECONNECT_KEY_LEN, SecretBytes, SecretKey32};
 
-/// Maximum total size for a single OSC 52 payload transferred on Stream 2 (8 MiB).
+/// Maximum total **decoded** size for a single OSC 52 payload (8 MiB).
 pub const MAX_OSC52_BYTES: u32 = 8 * 1024 * 1024;
+
+/// Maximum wire Base64 byte length carried across Stream 2 chunks for an 8 MiB decoded payload.
+pub const MAX_OSC52_WIRE_BYTES: u32 = MAX_OSC52_BYTES.div_ceil(3) * 4;
 
 /// Maximum payload bytes carried in a single Stream 2 OSC 52 chunk (16 KiB).
 pub const OSC52_CHUNK_MAX_BYTES: usize = 16 * 1024;
@@ -427,10 +430,10 @@ impl Stream2Message {
 }
 
 fn validate_osc52_chunk(offset: u32, total_len: u32, chunk_len: usize) -> Result<(), ProtoError> {
-    if total_len > MAX_OSC52_BYTES {
+    if total_len > MAX_OSC52_WIRE_BYTES {
         return Err(ProtoError::Osc52TooLarge {
             total_len,
-            max: MAX_OSC52_BYTES,
+            max: MAX_OSC52_WIRE_BYTES,
         });
     }
     if chunk_len > OSC52_CHUNK_MAX_BYTES {
