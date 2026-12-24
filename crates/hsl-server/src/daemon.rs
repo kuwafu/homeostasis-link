@@ -23,16 +23,19 @@ use crate::ipc::{
 use crate::limits::{AuthRateLimiter, DEFAULT_MAX_UNAUTH_QUIC, UnauthConnLimiter};
 use crate::pty::PtyLaunch;
 use crate::quic::build_quinn_server_config;
-use crate::relay::{LiveSessionRuntime, handle_stream_session};
+use crate::relay::{LiveSessionRuntime, StreamExtras, handle_stream_session_with_extras};
 use crate::session::SessionManager;
 use crate::state::{
     DaemonLock, RotatingLogger, StatePaths, check_linger_warning, cleanup_stale_sock,
     detach_daemon_process,
 };
-use crate::tcp::{AUTH_WAIT_TIMEOUT, TLS_HANDSHAKE_TIMEOUT, configure_tcp_socket};
+use crate::tcp::{AUTH_WAIT_TIMEOUT, LowatProbe, TLS_HANDSHAKE_TIMEOUT, configure_tcp_socket};
 
 /// Read/write timeout applied to local `daemon.sock` IPC connections.
 pub const IPC_IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Brief backoff after a transient `accept()` error so accept loops stay alive.
+pub const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Shared daemon state protected by lightweight synchronous mutexes.
 pub struct DaemonState {
@@ -122,14 +125,25 @@ pub async fn run_daemon(
 
     let ipc_state = Arc::clone(&state);
     let ipc_task = tokio::spawn(async move {
-        while let Ok((stream, _)) = unix_listener.accept().await {
-            let st = Arc::clone(&ipc_state);
-            tokio::spawn(async move {
-                let _ = handle_ipc_connection(stream, st).await;
-            });
+        loop {
+            match unix_listener.accept().await {
+                Ok((stream, _)) => {
+                    let st = Arc::clone(&ipc_state);
+                    tokio::spawn(async move {
+                        let _ = handle_ipc_connection(stream, st).await;
+                    });
+                }
+                Err(err) => {
+                    ipc_state
+                        .logger
+                        .log_line(&format!("IPC accept error: {err}"));
+                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                }
+            }
         }
     });
 
+    let shutdown_endpoint = endpoint.clone();
     let quic_state = Arc::clone(&state);
     let quic_task = tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
@@ -154,7 +168,13 @@ pub async fn run_daemon(
                             tokio::time::timeout(AUTH_WAIT_TIMEOUT, conn.accept_bi()).await;
                         match accept_res {
                             Ok(Ok((send, recv))) => {
-                                if let Err(err) = handle_stream_session(
+                                let extras = StreamExtras {
+                                    quic_conn: Some(conn.clone()),
+                                    lowat_probe: None,
+                                    logger: Some(st.logger.clone()),
+                                };
+                                let logger = st.logger.clone();
+                                if let Err(err) = handle_stream_session_with_extras(
                                     recv,
                                     send,
                                     st,
@@ -162,10 +182,11 @@ pub async fn run_daemon(
                                     AUTH_WAIT_TIMEOUT,
                                     PtyLaunch::LoginShell,
                                     Some(unauth_guard),
+                                    extras,
                                 )
                                 .await
                                 {
-                                    eprintln!("hsl-server: QUIC session ended: {err}");
+                                    logger.log_line(&format!("QUIC session ended: {err}"));
                                 }
                             }
                             _ => {
@@ -178,7 +199,7 @@ pub async fn run_daemon(
                         }
                     }
                     Ok(Err(err)) => {
-                        eprintln!("hsl-server: incoming QUIC error: {err}");
+                        st.logger.log_line(&format!("incoming QUIC error: {err}"));
                     }
                     Err(_) => {}
                 }
@@ -188,7 +209,17 @@ pub async fn run_daemon(
 
     let tcp_state = Arc::clone(&state);
     let tcp_task = tokio::spawn(async move {
-        while let Ok((stream, peer_addr)) = tcp_listener.accept().await {
+        loop {
+            let (stream, peer_addr) = match tcp_listener.accept().await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    tcp_state
+                        .logger
+                        .log_line(&format!("TCP accept error: {err}"));
+                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                    continue;
+                }
+            };
             let peer_ip = peer_addr.ip();
             let allowed = tcp_state
                 .rate_limiter
@@ -204,6 +235,7 @@ pub async fn run_daemon(
             if configure_tcp_socket(&stream).is_err() {
                 continue;
             }
+            let lowat_probe = LowatProbe::from_tcp(&stream).ok();
             let acceptor = tls_acceptor.clone();
             let st = Arc::clone(&tcp_state);
             tokio::spawn(async move {
@@ -220,8 +252,14 @@ pub async fn run_daemon(
                     }
                 };
                 // `unauth_guard` is passed in and dropped immediately once authentication completes.
+                let extras = StreamExtras {
+                    quic_conn: None,
+                    lowat_probe,
+                    logger: Some(st.logger.clone()),
+                };
+                let logger = st.logger.clone();
                 let (reader, writer) = tokio::io::split(tls_stream);
-                if let Err(err) = handle_stream_session(
+                if let Err(err) = handle_stream_session_with_extras(
                     reader,
                     writer,
                     st,
@@ -229,10 +267,11 @@ pub async fn run_daemon(
                     AUTH_WAIT_TIMEOUT,
                     PtyLaunch::LoginShell,
                     Some(unauth_guard),
+                    extras,
                 )
                 .await
                 {
-                    eprintln!("hsl-server: TCP fallback session ended: {err}");
+                    logger.log_line(&format!("TCP fallback session ended: {err}"));
                 }
             });
         }
@@ -241,10 +280,42 @@ pub async fn run_daemon(
     state.shutdown.notified().await;
     state.logger.log_line("daemon shutting down");
     ipc_task.abort();
-    quic_task.abort();
     tcp_task.abort();
+    shutdown_daemon(&state, Some(&shutdown_endpoint)).await;
+    quic_task.abort();
     let _ = std::fs::remove_file(&paths.sock_path);
     Ok(())
+}
+
+/// Gracefully notify all attached clients with `Disconnect { ServerShutdown }`,
+/// terminate & reap all live PTY runtimes, and close the QUIC endpoint.
+pub async fn shutdown_daemon(state: &DaemonState, endpoint: Option<&quinn::Endpoint>) {
+    let notified = state
+        .sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .shutdown_all();
+    let runtimes: Vec<Arc<LiveSessionRuntime>> = state
+        .runtimes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .drain()
+        .map(|(_, rt)| rt)
+        .collect();
+
+    if notified > 0 {
+        // Give writer_tasks a brief window to flush Disconnect { ServerShutdown } frames.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    for rt in runtimes {
+        let _ = tokio::task::spawn_blocking(move || rt.terminate()).await;
+    }
+
+    if let Some(ep) = endpoint {
+        ep.close(0u32.into(), b"server_shutdown");
+        let _ = tokio::time::timeout(Duration::from_secs(1), ep.wait_idle()).await;
+    }
 }
 
 /// Verify that a connected Unix domain socket peer shares the server's effective UID.

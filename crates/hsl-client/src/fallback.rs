@@ -20,10 +20,11 @@ use crate::clipboard::{Osc52Reassembler, write_clipboard_text};
 use crate::error::ClientError;
 use crate::escape::{EscapeFilter, EscapeOutcome};
 use crate::health::{
-    DEAD_TIMEOUT, PendingInputBuffer, ReconnectBackoff, SleepDetector, adaptive_keepalive_interval,
+    DEAD_TIMEOUT, PendingInputBuffer, PendingPushError, ReconnectBackoff, SleepDetector,
+    adaptive_keepalive_interval,
 };
 use crate::quic::build_quinn_client_config;
-use crate::roaming::bind_ephemeral_udp;
+use crate::roaming::{bind_ephemeral_udp, rebind_quic_endpoint};
 use crate::terminal::{RESIZE_POLL_INTERVAL, TerminalSize};
 
 /// Default QUIC no-response window before explicit cancel and serial TLS-TCP fallback (2.5 s).
@@ -133,7 +134,18 @@ pub async fn connect_serial_fallback(
     drop(ep);
 
     // Stage 2: Serial TLS 1.3 over TCP fallback (no WebSocket).
-    let tcp = tokio::time::timeout(cfg.tcp_tls_timeout, TcpStream::connect(addr))
+    connect_tcp_tls_fallback(addr, pin, cfg).await
+}
+
+/// Connect via plain TLS 1.3 over TCP with a SINGLE shared deadline covering both
+/// TCP connect and TLS handshake (`cfg.tcp_tls_timeout`).
+pub async fn connect_tcp_tls_fallback(
+    addr: SocketAddr,
+    pin: CertPin,
+    cfg: FallbackConfig,
+) -> Result<ConnectedStream, ClientError> {
+    let deadline = tokio::time::Instant::now() + cfg.tcp_tls_timeout;
+    let tcp = tokio::time::timeout_at(deadline, TcpStream::connect(addr))
         .await
         .map_err(|_| {
             ClientError::Io(io::Error::new(
@@ -147,7 +159,7 @@ pub async fn connect_serial_fallback(
     let tls_cfg = Arc::new(build_pinned_client_config(pin, provider)?);
     let connector = TlsConnector::from(tls_cfg);
     let sni = ServerName::try_from("hsl.local").expect("valid dummy sni");
-    let tls_stream = tokio::time::timeout(cfg.tcp_tls_timeout, connector.connect(sni, tcp))
+    let tls_stream = tokio::time::timeout_at(deadline, connector.connect(sni, tcp))
         .await
         .map_err(|_| {
             ClientError::Io(io::Error::new(
@@ -159,6 +171,41 @@ pub async fn connect_serial_fallback(
     Ok(ConnectedStream::TcpTls {
         stream: Box::new(tls_stream),
     })
+}
+
+/// Rebind an existing QUIC endpoint to a fresh ephemeral port and attempt reconnection.
+/// On failure, explicitly closes the endpoint so the caller can fall back serially to TLS-TCP.
+async fn try_rebind_and_reconnect_quic(
+    endpoint: quinn::Endpoint,
+    addr: SocketAddr,
+    cfg: FallbackConfig,
+) -> Result<ConnectedStream, ClientError> {
+    if let Err(err) = rebind_quic_endpoint(&endpoint, addr) {
+        endpoint.close(0u32.into(), b"rebind_failed");
+        return Err(err);
+    }
+
+    let attempt = tokio::time::timeout(cfg.quic_timeout, async {
+        let conn = endpoint.connect(addr, "hsl.local")?.await?;
+        let (send, recv) = conn.open_bi().await?;
+        Ok::<_, ClientError>((conn, send, recv))
+    })
+    .await;
+
+    if let Ok(Ok((conn, send, recv))) = attempt {
+        return Ok(ConnectedStream::Quic {
+            endpoint,
+            conn,
+            send,
+            recv,
+        });
+    }
+
+    endpoint.close(0u32.into(), b"rebind_timeout_fallback_to_tcp");
+    Err(ClientError::Io(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "QUIC rebind reconnect timed out",
+    )))
 }
 
 async fn write_frame_io<W: AsyncWrite + Unpin>(
@@ -229,18 +276,30 @@ where
     let mut backoff = ReconnectBackoff::default();
     let mut sleep_detector = SleepDetector::now();
     let mut disconnected_at: Option<Instant> = None;
+    let mut last_received_seq: u64 = 0;
+    let mut prev_quic_ep: Option<quinn::Endpoint> = None;
 
-    loop {
-        let stream = match connect_serial_fallback(addr, pin, cfg).await {
+    let result = loop {
+        // On QUIC stall, try rebind() onto a fresh ephemeral port before falling back to TLS-TCP.
+        let connect_res = if let Some(ep) = prev_quic_ep.take() {
+            match try_rebind_and_reconnect_quic(ep, addr, cfg).await {
+                Ok(s) => Ok(s),
+                Err(_) => connect_tcp_tls_fallback(addr, pin, cfg).await,
+            }
+        } else {
+            connect_serial_fallback(addr, pin, cfg).await
+        };
+
+        let stream = match connect_res {
             Ok(s) => s,
             Err(err) => {
                 if creds.is_none() {
-                    return Err(err);
+                    break Err(err);
                 }
                 let since = disconnected_at.get_or_insert_with(Instant::now).elapsed();
                 if since >= cfg.dead_timeout {
                     pending_inputs.confirm_dead();
-                    return Err(err);
+                    break Err(err);
                 }
                 tokio::time::sleep(backoff.next_delay()).await;
                 continue;
@@ -248,7 +307,7 @@ where
         };
         let last_kind = stream.kind();
 
-        let step_result = match stream {
+        let (step_result, maybe_quic_ep) = match stream {
             ConnectedStream::Quic {
                 endpoint,
                 conn,
@@ -258,6 +317,7 @@ where
                 let res = drive_stream(
                     recv,
                     send,
+                    Some(conn.clone()),
                     &mut creds,
                     &mut token_opt,
                     force,
@@ -266,6 +326,9 @@ where
                     &mut catchup_filter,
                     &mut escape,
                     &mut sleep_detector,
+                    &mut disconnected_at,
+                    &mut backoff,
+                    &mut last_received_seq,
                     &mut input_rx,
                     &mut write_out,
                     &mut get_size,
@@ -273,14 +336,14 @@ where
                 )
                 .await;
                 conn.close(0u32.into(), b"closing");
-                endpoint.wait_idle().await;
-                res
+                (res, Some(endpoint))
             }
             ConnectedStream::TcpTls { stream } => {
                 let (reader, writer) = tokio::io::split(*stream);
-                drive_stream(
+                let res = drive_stream(
                     reader,
                     writer,
+                    None,
                     &mut creds,
                     &mut token_opt,
                     force,
@@ -289,47 +352,85 @@ where
                     &mut catchup_filter,
                     &mut escape,
                     &mut sleep_detector,
+                    &mut disconnected_at,
+                    &mut backoff,
+                    &mut last_received_seq,
                     &mut input_rx,
                     &mut write_out,
                     &mut get_size,
                     &mut on_kitty,
                 )
-                .await
+                .await;
+                (res, None)
             }
         };
 
         match step_result {
-            Ok(StepOutcome::Exited(code)) => return Ok((code, last_kind)),
+            Ok(StepOutcome::Exited(code)) => {
+                if let Some(ep) = maybe_quic_ep {
+                    ep.close(0u32.into(), b"exited");
+                    ep.wait_idle().await;
+                }
+                break Ok((code, last_kind));
+            }
             Ok(StepOutcome::Disconnected(reason)) => {
                 if !should_reconnect(reason) {
-                    return Err(ClientError::AuthRejected(reason));
+                    if let Some(ep) = maybe_quic_ep {
+                        ep.close(0u32.into(), b"fatal_disconnect");
+                        ep.wait_idle().await;
+                    }
+                    break Err(ClientError::AuthRejected(reason));
                 }
                 // Retryable disconnect (e.g., NetworkTimeout): keep pending inputs until Dead.
                 let since = disconnected_at.get_or_insert_with(Instant::now).elapsed();
                 if since >= cfg.dead_timeout {
+                    if let Some(ep) = maybe_quic_ep {
+                        ep.close(0u32.into(), b"dead_timeout");
+                        ep.wait_idle().await;
+                    }
                     pending_inputs.confirm_dead();
-                    return Err(ClientError::AuthRejected(DisconnectReason::NetworkTimeout));
+                    break Err(ClientError::AuthRejected(DisconnectReason::NetworkTimeout));
                 }
+                // Preserve QUIC endpoint so the next loop attempts rebind() before TCP fallback.
+                prev_quic_ep = maybe_quic_ep;
                 tokio::time::sleep(backoff.next_delay()).await;
             }
             Err(err) => {
                 if let ClientError::AuthRejected(reason) = &err
                     && !should_reconnect(*reason)
                 {
-                    return Err(err);
+                    if let Some(ep) = maybe_quic_ep {
+                        ep.close(0u32.into(), b"auth_rejected");
+                        ep.wait_idle().await;
+                    }
+                    break Err(err);
                 }
-                if creds.is_none() {
-                    return Err(err);
+                if creds.is_none() || pending_inputs.is_dead() {
+                    if let Some(ep) = maybe_quic_ep {
+                        ep.close(0u32.into(), b"fatal_error");
+                        ep.wait_idle().await;
+                    }
+                    break Err(err);
                 }
                 let since = disconnected_at.get_or_insert_with(Instant::now).elapsed();
                 if since >= cfg.dead_timeout {
+                    if let Some(ep) = maybe_quic_ep {
+                        ep.close(0u32.into(), b"dead_timeout");
+                        ep.wait_idle().await;
+                    }
                     pending_inputs.confirm_dead();
-                    return Err(err);
+                    break Err(err);
                 }
+                prev_quic_ep = maybe_quic_ep;
                 tokio::time::sleep(backoff.next_delay()).await;
             }
         }
+    };
+
+    if let Some(ep) = prev_quic_ep {
+        ep.close(0u32.into(), b"session_end");
     }
+    result
 }
 
 enum StepOutcome {
@@ -337,10 +438,30 @@ enum StepOutcome {
     Disconnected(DisconnectReason),
 }
 
+fn handle_stream2_frame(frame: Frame, osc52_reassembler: &mut Osc52Reassembler) {
+    match Stream2Message::decode(&frame.payload) {
+        Ok(s2_msg) => match osc52_reassembler.feed(s2_msg) {
+            Ok(Some(text)) => {
+                if let Err(err) = write_clipboard_text(&text) {
+                    eprintln!("hsl: warning: {err}");
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("hsl: warning: {err}");
+            }
+        },
+        Err(err) => {
+            eprintln!("hsl: warning: invalid Stream 2 message: {err}");
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive_stream<R, W, FWrite, FSize, FKitty>(
     mut reader: R,
     mut writer: W,
+    quic_conn: Option<quinn::Connection>,
     creds: &mut Option<ReconnectCredentials>,
     token_opt: &mut Option<SecretBytes>,
     force: bool,
@@ -349,6 +470,9 @@ async fn drive_stream<R, W, FWrite, FSize, FKitty>(
     catchup_filter: &mut CatchupQueryFilter,
     escape: &mut EscapeFilter,
     sleep_detector: &mut SleepDetector,
+    disconnected_at: &mut Option<Instant>,
+    backoff: &mut ReconnectBackoff,
+    last_received_seq: &mut u64,
     input_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
     write_out: &mut FWrite,
     get_size: &mut FSize,
@@ -377,12 +501,14 @@ where
         }
 
         if let Some(c) = creds.as_mut() {
-            // Reconnect: challenge-response proof bound to reconnect_key + incremented conn_seq.
+            // Reconnect: challenge-response proof bound to reconnect_key + incremented conn_seq
+            // + client-reported `last_received_seq` so server catchup starts without gaps.
             c.conn_seq += 1;
             let init = Stream1Message::AuthReconnect {
                 session_id: c.session_id,
                 key_generation: c.key_generation,
                 conn_seq: c.conn_seq,
+                last_received_seq: *last_received_seq,
                 proof: [0u8; 32],
             };
             write_frame_io(&mut writer, StreamId::Primary, &init.encode()?).await?;
@@ -408,6 +534,7 @@ where
                 session_id: c.session_id,
                 key_generation: c.key_generation,
                 conn_seq: c.conn_seq,
+                last_received_seq: *last_received_seq,
                 proof,
             };
             write_frame_io(&mut writer, StreamId::Primary, &reply.encode()?).await?;
@@ -472,25 +599,53 @@ where
     let mut last_size = get_size();
     let mut catchup_complete = !is_reconnect;
 
-    // On initial connect (no catchup phase), send Resize immediately.
-    if catchup_complete && let Some(size) = last_size {
-        ctrl_seq += 1;
-        let msg = Stream1Message::Resize {
-            ctrl_seq,
-            cols: size.cols,
-            rows: size.rows,
-        };
-        write_frame_io(&mut writer, StreamId::Primary, &msg.encode()?).await?;
+    // On initial connect (no catchup phase), reset health timers and send Resize immediately.
+    if catchup_complete {
+        *disconnected_at = None;
+        backoff.reset();
+        if let Some(size) = last_size {
+            ctrl_seq += 1;
+            let msg = Stream1Message::Resize {
+                ctrl_seq,
+                cols: size.cols,
+                rows: size.rows,
+            };
+            write_frame_io(&mut writer, StreamId::Primary, &msg.encode()?).await?;
+        }
     }
+
+    // Spawn independent unidirectional Stream 2 reader for QUIC connections.
+    let (mut s2_rx, s2_task) = if let Some(conn) = quic_conn {
+        let (tx, rx) = mpsc::channel::<Frame>(64);
+        let task = tokio::spawn(async move {
+            while let Ok(mut uni) = conn.accept_uni().await {
+                let tx_stream = tx.clone();
+                tokio::spawn(async move {
+                    while let Ok(Some(frame)) = read_frame_io(&mut uni).await {
+                        if frame.stream == StreamId::Clipboard
+                            && tx_stream.send(frame).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (Some(rx), Some(task))
+    } else {
+        (None, None)
+    };
 
     let mut resize_tick = tokio::time::interval(RESIZE_POLL_INTERVAL);
     resize_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut health_tick = tokio::time::interval(Duration::from_secs(1));
+    let health_interval =
+        (cfg.dead_timeout / 4).clamp(Duration::from_millis(50), Duration::from_secs(1));
+    let mut health_tick = tokio::time::interval(health_interval);
     health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_traffic = Instant::now();
     let mut last_ping = Instant::now();
 
-    loop {
+    let outcome = loop {
         let flush_sleep = async {
             match batcher.next_deadline() {
                 Some(deadline) => {
@@ -502,11 +657,15 @@ where
 
         tokio::select! {
             frame_res = read_frame_io(&mut reader) => {
-                match frame_res? {
-                    Some(frame) if frame.stream == StreamId::Primary => {
+                match frame_res {
+                    Ok(Some(frame)) if frame.stream == StreamId::Primary => {
                         last_traffic = Instant::now();
                         match Stream1Message::decode(&frame.payload)? {
-                            Stream1Message::PtyOutput { is_catchup, data, .. } => {
+                            Stream1Message::PtyOutput { seq, is_catchup, data } => {
+                                let end_seq = seq.saturating_add(data.len() as u64);
+                                if end_seq > *last_received_seq {
+                                    *last_received_seq = end_seq;
+                                }
                                 // Client-side second line of defense: strip any OSC 52 Read(?)
                                 // (raw or tmux-DCS-wrapped) and never pass raw OSC 52 to terminal.
                                 let guarded = client_osc52_guard.feed(&data, Instant::now());
@@ -523,16 +682,29 @@ where
                                     write_out(&chunk)?;
                                 }
                             }
-                            Stream1Message::CatchupEnd { .. } => {
+                            Stream1Message::OutputGap { next_seq, is_catchup, .. } => {
+                                if next_seq > *last_received_seq {
+                                    *last_received_seq = next_seq;
+                                }
+                                if is_catchup && !catchup_filter.is_active() {
+                                    catchup_filter.set_active(true);
+                                }
+                            }
+                            Stream1Message::CatchupEnd { head_seq, .. } => {
+                                if head_seq > *last_received_seq {
+                                    *last_received_seq = head_seq;
+                                }
                                 let rem = catchup_filter.set_active(false);
                                 if !rem.is_empty()
                                     && let Some(chunk) = batcher.push(&rem, Instant::now())
                                 {
                                     write_out(&chunk)?;
                                 }
-                                // Strict order step 3: ONLY AFTER CatchupEnd do we send TIOCSWINSZ
-                                // and replay unacknowledged inputs.
+                                // Strict order step 3: ONLY AFTER CatchupEnd do we mark the
+                                // reconnect healthy, send TIOCSWINSZ, and replay unacked inputs.
                                 catchup_complete = true;
+                                *disconnected_at = None;
+                                backoff.reset();
                                 if let Some(size) = last_size {
                                     ctrl_seq += 1;
                                     let msg = Stream1Message::Resize {
@@ -560,42 +732,45 @@ where
                                 if let Some(rest) = batcher.flush_all(Instant::now()) {
                                     write_out(&rest)?;
                                 }
-                                return Ok(StepOutcome::Exited(exit_code));
+                                break Ok(StepOutcome::Exited(exit_code));
                             }
                             Stream1Message::Disconnect { reason, .. } => {
                                 if let Some(rest) = batcher.flush_all(Instant::now()) {
                                     write_out(&rest)?;
                                 }
-                                return Ok(StepOutcome::Disconnected(reason));
+                                break Ok(StepOutcome::Disconnected(reason));
                             }
                             _ => {}
                         }
                     }
-                    Some(frame) if frame.stream == StreamId::Clipboard => {
+                    Ok(Some(frame)) if frame.stream == StreamId::Clipboard => {
                         last_traffic = Instant::now();
-                        match Stream2Message::decode(&frame.payload) {
-                            Ok(s2_msg) => match osc52_reassembler.feed(s2_msg) {
-                                Ok(Some(text)) => {
-                                    if let Err(err) = write_clipboard_text(&text) {
-                                        eprintln!("hsl: warning: {err}");
-                                    }
-                                }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    eprintln!("hsl: warning: {err}");
-                                }
-                            },
-                            Err(err) => {
-                                eprintln!("hsl: warning: invalid Stream 2 message: {err}");
-                            }
-                        }
+                        handle_stream2_frame(frame, &mut osc52_reassembler);
                     }
-                    Some(_) => {}
-                    None => {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
                         if let Some(rest) = batcher.flush_all(Instant::now()) {
                             write_out(&rest)?;
                         }
-                        return Ok(StepOutcome::Disconnected(DisconnectReason::NetworkTimeout));
+                        break Ok(StepOutcome::Disconnected(DisconnectReason::NetworkTimeout));
+                    }
+                    Err(err) => break Err(err),
+                }
+            }
+            maybe_s2 = async {
+                match s2_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match maybe_s2 {
+                    Some(frame) => {
+                        last_traffic = Instant::now();
+                        handle_stream2_frame(frame, &mut osc52_reassembler);
+                    }
+                    None => {
+                        // Uni-stream task ended; disable arm to avoid busy-polling None.
+                        s2_rx = None;
                     }
                 }
             }
@@ -607,28 +782,41 @@ where
             maybe_input = input_rx.recv() => {
                 match maybe_input {
                     Some(data) if !data.is_empty() && !pending_inputs.is_dead() => {
-                        last_traffic = Instant::now();
+                        // Do NOT update `last_traffic` on local input; only server frames prove link liveness.
                         match escape.feed(&data) {
                             EscapeOutcome::Forward(bytes) => {
-                                if let Some(seq) = pending_inputs.push(bytes.clone()) {
-                                    let msg = Stream1Message::Input { input_seq: seq, data: bytes };
-                                    write_frame_io(&mut writer, StreamId::Primary, &msg.encode()?).await?;
+                                match pending_inputs.push(bytes.clone()) {
+                                    Ok(Some(seq)) => {
+                                        let msg = Stream1Message::Input { input_seq: seq, data: bytes };
+                                        write_frame_io(&mut writer, StreamId::Primary, &msg.encode()?).await?;
+                                    }
+                                    Ok(None) => {}
+                                    Err(PendingPushError::Overflow) => {
+                                        eprintln!(
+                                            "hsl: warning: pending input buffer overflow; halting input and closing session"
+                                        );
+                                        pending_inputs.confirm_dead();
+                                        break Err(ClientError::Io(io::Error::other(
+                                            "pending input buffer overflow",
+                                        )));
+                                    }
+                                    Err(PendingPushError::Dead) => {}
                                 }
                             }
                             EscapeOutcome::Disconnect { forward_before_disconnect } => {
-                                if let Some(seq) = pending_inputs.push(forward_before_disconnect.clone()) {
+                                if let Ok(Some(seq)) = pending_inputs.push(forward_before_disconnect.clone()) {
                                     let msg = Stream1Message::Input {
                                         input_seq: seq,
                                         data: forward_before_disconnect,
                                     };
                                     let _ = write_frame_io(&mut writer, StreamId::Primary, &msg.encode()?).await;
                                 }
-                                return Ok(StepOutcome::Exited(0));
+                                break Ok(StepOutcome::Exited(0));
                             }
                         }
                     }
                     Some(_) => {}
-                    None => return Ok(StepOutcome::Exited(0)),
+                    None => break Ok(StepOutcome::Exited(0)),
                 }
             }
             _ = resize_tick.tick() => {
@@ -652,11 +840,11 @@ where
                 let now = Instant::now();
                 if sleep_detector.check_wake(now, std::time::SystemTime::now()) {
                     // System woke from sleep: force immediate reconnect probe.
-                    return Ok(StepOutcome::Disconnected(DisconnectReason::NetworkTimeout));
+                    break Ok(StepOutcome::Disconnected(DisconnectReason::NetworkTimeout));
                 }
                 let idle = now.saturating_duration_since(last_traffic);
                 if idle >= cfg.dead_timeout {
-                    return Ok(StepOutcome::Disconnected(DisconnectReason::NetworkTimeout));
+                    break Ok(StepOutcome::Disconnected(DisconnectReason::NetworkTimeout));
                 }
                 let interval = adaptive_keepalive_interval(idle);
                 if now.saturating_duration_since(last_ping) >= interval {
@@ -667,5 +855,10 @@ where
                 }
             }
         }
+    };
+
+    if let Some(task) = s2_task {
+        task.abort();
     }
+    outcome
 }

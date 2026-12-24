@@ -227,6 +227,17 @@ impl SessionManager {
             false
         }
     }
+
+    /// Notify all attached clients with [`DisconnectReason::ServerShutdown`] and clear sessions.
+    pub fn shutdown_all(&mut self) -> usize {
+        let count = self.sessions.len();
+        for (_id, mut rec) in self.sessions.drain() {
+            if let Some(tx) = rec.kick_tx.take() {
+                let _ = tx.send(DisconnectReason::ServerShutdown);
+            }
+        }
+        count
+    }
 }
 
 impl Default for SessionManager {

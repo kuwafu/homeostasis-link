@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
 use nix::libc;
@@ -16,6 +17,15 @@ use nix::unistd::{Pid, setsid};
 use tokio::io::unix::AsyncFd;
 
 use crate::error::ServerError;
+
+/// Grace period after `EIO` to let a normally-exiting leader become a zombie before `SIGTERM`.
+const EIO_NATURAL_EXIT_GRACE: Duration = Duration::from_millis(250);
+/// Grace period after `SIGTERM` before escalating to `SIGKILL`.
+const TERM_GRACE: Duration = Duration::from_millis(500);
+/// Grace period after `SIGKILL` while polling `waitpid(WNOHANG)`.
+const KILL_GRACE: Duration = Duration::from_millis(500);
+/// Poll interval for non-blocking `waitpid` / `waitid` loops.
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Command specification used to spawn a PTY session.
 #[derive(Debug, Clone)]
@@ -166,31 +176,47 @@ impl PtySession {
         Ok(())
     }
 
-    /// Terminate any remaining processes in the child's process group and reap the child.
+    /// Terminate any remaining processes in the child's process group and reap the child
+    /// with a bounded `SIGTERM` -> `SIGKILL` escalation.
     pub fn terminate_and_reap(&self) -> i32 {
-        if self.reaped.swap(true, Ordering::SeqCst) {
-            return 0;
-        }
-        let _ = killpg(self.child_pid, Signal::SIGTERM);
-        match waitpid(self.child_pid, None) {
-            Ok(WaitStatus::Exited(_, code)) => code,
-            Ok(WaitStatus::Signaled(_, sig, _)) => 128 + sig as i32,
-            _ => 1,
-        }
+        self.terminate_and_reap_with_timeouts(TERM_GRACE, KILL_GRACE)
     }
 
-    /// Reap the child process after `EIO` and send `SIGTERM` to clean up stray group members.
-    pub fn reap_after_eio(&self) -> i32 {
+    /// Terminate and reap with explicit grace timeouts (used by unit tests).
+    pub fn terminate_and_reap_with_timeouts(
+        &self,
+        term_grace: Duration,
+        kill_grace: Duration,
+    ) -> i32 {
         if self.reaped.swap(true, Ordering::SeqCst) {
             return 0;
         }
-        let code = match waitpid(self.child_pid, None) {
-            Ok(WaitStatus::Exited(_, code)) => code,
-            Ok(WaitStatus::Signaled(_, sig, _)) => 128 + sig as i32,
-            _ => 1,
-        };
         let _ = killpg(self.child_pid, Signal::SIGTERM);
-        code
+        wait_pid_with_escalation(self.child_pid, term_grace, kill_grace)
+    }
+
+    /// Reap the child process after `EIO`:
+    /// 1. Briefly wait (without reaping, via `WNOWAIT`) for a normally-exiting leader to become a zombie.
+    /// 2. Send `SIGTERM` to the process group BEFORE reaping so the PID/PGID cannot be reused.
+    /// 3. Reap with bounded `SIGTERM` -> `SIGKILL` escalation.
+    pub fn reap_after_eio(&self) -> i32 {
+        self.reap_after_eio_with_timeouts(EIO_NATURAL_EXIT_GRACE, TERM_GRACE, KILL_GRACE)
+    }
+
+    /// Reap after `EIO` with explicit grace timeouts (used by unit tests).
+    pub fn reap_after_eio_with_timeouts(
+        &self,
+        natural_exit_grace: Duration,
+        term_grace: Duration,
+        kill_grace: Duration,
+    ) -> i32 {
+        if self.reaped.swap(true, Ordering::SeqCst) {
+            return 0;
+        }
+        let _ = wait_exited_nowait(self.child_pid, natural_exit_grace);
+        // Send killpg while the leader is still unreaped (zombie or alive) to avoid PID reuse race.
+        let _ = killpg(self.child_pid, Signal::SIGTERM);
+        wait_pid_with_escalation(self.child_pid, term_grace, kill_grace)
     }
 }
 
@@ -261,21 +287,76 @@ fn write_fd_nonblock(fd: i32, data: &[u8]) -> io::Result<usize> {
     Ok(n as usize)
 }
 
-/// Best-effort close of inherited file descriptors >= 3 in the forked child before exec.
+/// Wait (without reaping) until `pid` enters an exited state or `grace` elapses.
+fn wait_exited_nowait(pid: Pid, grace: Duration) -> bool {
+    let deadline = Instant::now() + grace;
+    loop {
+        let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid.as_raw() as libc::id_t,
+                &mut siginfo,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            let si_pid = unsafe { siginfo.si_pid() };
+            if si_pid != 0 {
+                return true;
+            }
+        } else {
+            return false;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(WAIT_POLL_INTERVAL);
+    }
+}
+
+/// Poll `waitpid(WNOHANG)` up to `term_grace`, escalating to `SIGKILL` for `kill_grace` if needed.
+fn wait_pid_with_escalation(pid: Pid, term_grace: Duration, kill_grace: Duration) -> i32 {
+    if let Some(code) = poll_waitpid(pid, term_grace) {
+        return code;
+    }
+    let _ = killpg(pid, Signal::SIGKILL);
+    poll_waitpid(pid, kill_grace).unwrap_or(1)
+}
+
+fn poll_waitpid(pid: Pid, timeout: Duration) -> Option<i32> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::Exited(_, code)) => return Some(code),
+            Ok(WaitStatus::Signaled(_, sig, _)) => return Some(128 + sig as i32),
+            Ok(WaitStatus::StillAlive) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(WAIT_POLL_INTERVAL);
+            }
+            Ok(_) => return None,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => return Some(1),
+        }
+    }
+}
+
+/// Mark inherited file descriptors >= 3 as `O_CLOEXEC` in the forked child before exec.
 ///
-/// Uses `close_range` on Linux when available, falling back to scanning `OPEN_MAX`.
+/// Uses Linux `close_range(..., CLOSE_RANGE_CLOEXEC)` so Rust's internal `O_CLOEXEC` exec
+/// error pipe is preserved intact and `sysconf(_SC_OPEN_MAX)` (not async-signal-safe) is avoided.
 fn close_extra_fds() {
     #[cfg(target_os = "linux")]
     unsafe {
-        if libc::syscall(libc::SYS_close_range, 3usize, !0u32 as usize, 0usize) == 0 {
-            return;
-        }
-    }
-    unsafe {
-        let max_fd = libc::sysconf(libc::_SC_OPEN_MAX);
-        let limit = if max_fd > 3 { max_fd.min(4096) } else { 1024 };
-        for fd in 3..limit {
-            let _ = libc::close(fd as i32);
-        }
+        // Linux UAPI <linux/close_range.h>: CLOSE_RANGE_CLOEXEC = 1 << 2 (4).
+        const CLOSE_RANGE_CLOEXEC: usize = 1 << 2;
+        let _ = libc::syscall(
+            libc::SYS_close_range,
+            3usize,
+            !0u32 as usize,
+            CLOSE_RANGE_CLOEXEC,
+        );
     }
 }

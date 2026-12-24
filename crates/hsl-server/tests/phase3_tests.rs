@@ -284,6 +284,7 @@ mod unix_phase3_tests {
             session_id: sid,
             key_generation: key_gen,
             conn_seq: next_seq,
+            last_received_seq: 0,
             proof: [0u8; 32],
         };
         write_frame_io(&mut c2w, StreamId::Primary, &init.encode().unwrap())
@@ -299,6 +300,7 @@ mod unix_phase3_tests {
             session_id: sid,
             key_generation: key_gen,
             conn_seq: next_seq,
+            last_received_seq: 0,
             proof,
         };
         write_frame_io(&mut c2w, StreamId::Primary, &reply.encode().unwrap())

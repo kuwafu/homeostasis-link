@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,10 +17,87 @@ use crate::error::ServerError;
 use crate::kitty::KittyTracker;
 use crate::limits::UnauthConnGuard;
 use crate::pty::{PtyLaunch, PtySession};
+use crate::quic::write_frame_async;
 use crate::ringbuf::{OutputRingBuffer, ReadChunk};
-use crate::tcp::{TcpFrameTxQueue, read_frame_io, write_frame_io};
+use crate::state::RotatingLogger;
+use crate::tcp::{LowatProbe, TcpFrameTxQueue, read_frame_io, write_frame_io};
 
 const MAX_PTY_CHUNK_BYTES: usize = 32 * 1024;
+const MAX_SUPPRESSED_TIDS: usize = 64;
+const OSC52_WARN_THROTTLE: Duration = Duration::from_secs(5);
+
+/// Optional transport-specific hooks passed into [`handle_stream_session_with_extras`].
+#[derive(Default)]
+pub struct StreamExtras {
+    /// When set (QUIC connections), Stream 2 travels on an independent unidirectional stream.
+    pub quic_conn: Option<quinn::Connection>,
+    /// When set (TCP fallback connections), gates Stream 2 interleaving on kernel LOWAT headroom.
+    pub lowat_probe: Option<LowatProbe>,
+    /// When set (daemon mode), warnings route to the rotating daemon log instead of `/dev/null`.
+    pub logger: Option<RotatingLogger>,
+}
+
+/// Bounded state tracking aborted/suppressed OSC 52 transfers and warning throttling.
+#[derive(Debug, Default)]
+pub struct Osc52DispatchState {
+    suppressed_tids: VecDeque<u64>,
+    last_warn_at: Option<Instant>,
+    suppressed_warns: u64,
+    queue_full_active: bool,
+}
+
+impl Osc52DispatchState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record `tid` as aborted/suppressed. Returns `true` if newly recorded, `false` if already present.
+    pub fn mark_aborted(&mut self, tid: u64) -> bool {
+        if self.suppressed_tids.contains(&tid) {
+            return false;
+        }
+        if self.suppressed_tids.len() >= MAX_SUPPRESSED_TIDS {
+            self.suppressed_tids.pop_front();
+        }
+        self.suppressed_tids.push_back(tid);
+        true
+    }
+
+    pub fn is_aborted(&self, tid: u64) -> bool {
+        self.suppressed_tids.contains(&tid)
+    }
+
+    pub fn suppressed_warn_count(&self) -> u64 {
+        self.suppressed_warns
+    }
+
+    fn log_throttled(&mut self, logger: Option<&RotatingLogger>, msg: &str, now: Instant) {
+        if let Some(prev) = self.last_warn_at
+            && now.saturating_duration_since(prev) < OSC52_WARN_THROTTLE
+        {
+            self.suppressed_warns = self.suppressed_warns.saturating_add(1);
+            return;
+        }
+        let extra = std::mem::take(&mut self.suppressed_warns);
+        self.last_warn_at = Some(now);
+        if extra > 0 {
+            log_warn(
+                logger,
+                &format!("{msg} (suppressed {extra} similar warnings)"),
+            );
+        } else {
+            log_warn(logger, msg);
+        }
+    }
+}
+
+fn log_warn(logger: Option<&RotatingLogger>, msg: &str) {
+    if let Some(l) = logger {
+        l.log_line(msg);
+    } else {
+        eprintln!("{msg}");
+    }
+}
 
 /// Bounded Stream 2 queue capacity (1024 * 16 KiB = 16 MiB max buffered per live connection).
 pub const OSC52_CHANNEL_CAP: usize = 1024;
@@ -47,8 +125,17 @@ pub struct LiveSessionRuntime {
 
 impl LiveSessionRuntime {
     /// Spawn a new persistent PTY session feeding the strict serial
-    /// `PTY -> Osc52Demux -> OutputRingBuffer` pipeline.
+    /// `PTY -> Osc52Demux -> OutputRingBuffer` pipeline (manual/test mode logs to stderr).
     pub fn spawn(session_id: u64, launch: &PtyLaunch) -> Result<Arc<Self>, ServerError> {
+        Self::spawn_with_logger(session_id, launch, None)
+    }
+
+    /// Spawn a new persistent PTY session routing warnings to `logger` when running as daemon.
+    pub fn spawn_with_logger(
+        session_id: u64,
+        launch: &PtyLaunch,
+        logger: Option<RotatingLogger>,
+    ) -> Result<Arc<Self>, ServerError> {
         let pty = Arc::new(PtySession::spawn(launch, 80, 24)?);
         let master = pty.master_handle();
         let ring = Arc::new(Mutex::new(OutputRingBuffer::new()));
@@ -65,9 +152,11 @@ impl LiveSessionRuntime {
         let reader_pty = Arc::clone(&pty);
         let reader_osc52 = Arc::clone(&rt_ref);
         let reader_tid = Arc::clone(&transfer_counter);
+        let reader_logger = logger.clone();
         let reader_task = tokio::spawn(async move {
             let mut buf = vec![0u8; 16 * 1024];
             let mut demux = Osc52Demux::new();
+            let mut dispatch_state = Osc52DispatchState::new();
             loop {
                 tokio::select! {
                     read_res = PtySession::read(&reader_master, &mut buf) => {
@@ -82,10 +171,12 @@ impl LiveSessionRuntime {
                                     reader_notify.notify_waiters();
                                 }
                                 for event in demux_out.events {
-                                    dispatch_osc52_event(
+                                    dispatch_osc52_event_with_state(
                                         event,
                                         &reader_osc52,
                                         &reader_tid,
+                                        &mut dispatch_state,
+                                        reader_logger.as_ref(),
                                     );
                                 }
                             }
@@ -94,7 +185,13 @@ impl LiveSessionRuntime {
                     }
                     () = tokio::time::sleep(Duration::from_millis(500)) => {
                         if let Some(ev) = demux.flush_if_timed_out(Instant::now(), DEFAULT_OSC52_TIMEOUT) {
-                            dispatch_osc52_event(ev, &reader_osc52, &reader_tid);
+                            dispatch_osc52_event_with_state(
+                                ev,
+                                &reader_osc52,
+                                &reader_tid,
+                                &mut dispatch_state,
+                                reader_logger.as_ref(),
+                            );
                         }
                     }
                 }
@@ -178,37 +275,106 @@ pub fn chunk_osc52_write(transfer_id: u64, payload: &[u8]) -> Vec<Stream2Message
     chunks
 }
 
-/// Dispatch one [`Osc52Event`] onto the Stream 2 channel without blocking the PTY reader.
-///
-/// Reserves the final slot (`capacity() <= 1`) so an `Osc52Abort` notification is guaranteed
-/// to be enqueued when the bounded Stream 2 queue reaches capacity.
+/// Dispatch one [`Osc52Event`] using a fresh transient state (convenience wrapper).
 pub fn dispatch_osc52_event(
     event: Osc52Event,
     sink: &Mutex<Option<mpsc::Sender<Stream2Message>>>,
     tid_counter: &AtomicU64,
 ) {
+    let mut state = Osc52DispatchState::new();
+    dispatch_osc52_event_with_state(event, sink, tid_counter, &mut state, None);
+}
+
+/// Emit at most one `Osc52Abort` for `tid` and record it as suppressed.
+pub fn dispatch_osc52_abort_once(
+    tid: u64,
+    reason: Osc52AbortReason,
+    sink: &Mutex<Option<mpsc::Sender<Stream2Message>>>,
+    state: &mut Osc52DispatchState,
+    logger: Option<&RotatingLogger>,
+) {
+    if !state.mark_aborted(tid) {
+        return;
+    }
+    state.log_throttled(
+        logger,
+        &format!("hsl-server: warning: aborting OSC 52 transfer {tid} ({reason:?})"),
+        Instant::now(),
+    );
+    let guard = sink
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(tx) = guard.as_ref() {
+        let _ = tx.try_send(Stream2Message::Osc52Abort {
+            transfer_id: tid,
+            reason,
+        });
+    }
+}
+
+/// Dispatch one [`Osc52Event`] onto the Stream 2 channel without blocking the PTY reader.
+///
+/// - Reserves the final slot (`capacity() <= 1`) so an `Osc52Abort` notification is guaranteed
+///   to be enqueued when the bounded Stream 2 queue reaches capacity.
+/// - Tracks suppressed/aborted transfer IDs and throttles warnings to prevent abort/log storms.
+pub fn dispatch_osc52_event_with_state(
+    event: Osc52Event,
+    sink: &Mutex<Option<mpsc::Sender<Stream2Message>>>,
+    tid_counter: &AtomicU64,
+    state: &mut Osc52DispatchState,
+    logger: Option<&RotatingLogger>,
+) {
+    let now = Instant::now();
     match event {
         Osc52Event::Write { payload } => {
             let guard = sink
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(tx) = guard.as_ref() {
+                if tx.capacity() > 1 {
+                    state.queue_full_active = false;
+                } else if state.queue_full_active {
+                    state.log_throttled(
+                        logger,
+                        "hsl-server: warning: Stream 2 queue still full; suppressing OSC 52 write",
+                        now,
+                    );
+                    return;
+                }
+
                 let tid = tid_counter.fetch_add(1, Ordering::Relaxed);
                 for msg in chunk_osc52_write(tid, &payload) {
+                    if state.is_aborted(tid) {
+                        break;
+                    }
                     if tx.capacity() <= 1 {
-                        eprintln!(
-                            "hsl-server: warning: Stream 2 queue full; aborting OSC 52 transfer {tid}"
-                        );
-                        let _ = tx.try_send(Stream2Message::Osc52Abort {
-                            transfer_id: tid,
-                            reason: Osc52AbortReason::SizeLimitExceeded,
-                        });
+                        if state.mark_aborted(tid) {
+                            state.queue_full_active = true;
+                            state.log_throttled(
+                                logger,
+                                &format!(
+                                    "hsl-server: warning: Stream 2 queue full; aborting OSC 52 transfer {tid}"
+                                ),
+                                now,
+                            );
+                            let _ = tx.try_send(Stream2Message::Osc52Abort {
+                                transfer_id: tid,
+                                reason: Osc52AbortReason::SizeLimitExceeded,
+                            });
+                        }
                         break;
                     }
                     if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(msg) {
-                        eprintln!(
-                            "hsl-server: warning: Stream 2 queue full; aborting OSC 52 transfer {tid}"
-                        );
+                        if state.mark_aborted(tid) {
+                            state.queue_full_active = true;
+                            state.log_throttled(
+                                logger,
+                                &format!(
+                                    "hsl-server: warning: Stream 2 queue full; aborting OSC 52 transfer {tid}"
+                                ),
+                                now,
+                            );
+                        }
                         break;
                     }
                 }
@@ -216,46 +382,63 @@ pub fn dispatch_osc52_event(
             // Detached: intentionally drop without buffering so old copies never overwrite later.
         }
         Osc52Event::WriteOverflow { max_bytes } => {
-            eprintln!(
-                "hsl-server: warning: OSC 52 write exceeded limit ({max_bytes} bytes); aborted"
+            state.log_throttled(
+                logger,
+                &format!(
+                    "hsl-server: warning: OSC 52 write exceeded limit ({max_bytes} bytes); aborted"
+                ),
+                now,
             );
             let guard = sink
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(tx) = guard.as_ref() {
+            if let Some(tx) = guard.as_ref()
+                && !state.queue_full_active
+            {
                 let tid = tid_counter.fetch_add(1, Ordering::Relaxed);
-                let _ = tx.try_send(Stream2Message::Osc52Abort {
-                    transfer_id: tid,
-                    reason: Osc52AbortReason::SizeLimitExceeded,
-                });
+                if state.mark_aborted(tid) {
+                    let _ = tx.try_send(Stream2Message::Osc52Abort {
+                        transfer_id: tid,
+                        reason: Osc52AbortReason::SizeLimitExceeded,
+                    });
+                }
             }
         }
         Osc52Event::ReadBlocked => {
-            eprintln!("hsl-server: warning: blocked OSC 52 Read(?) query at PTY boundary");
+            state.log_throttled(
+                logger,
+                "hsl-server: warning: blocked OSC 52 Read(?) query at PTY boundary",
+                now,
+            );
         }
         Osc52Event::TruncatedWarning => {
-            eprintln!("hsl-server: warning: dropped unterminated OSC 52 sequence and recovered");
+            state.log_throttled(
+                logger,
+                "hsl-server: warning: dropped unterminated OSC 52 sequence and recovered",
+                now,
+            );
             let guard = sink
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(tx) = guard.as_ref() {
+            if let Some(tx) = guard.as_ref()
+                && !state.queue_full_active
+            {
                 let tid = tid_counter.fetch_add(1, Ordering::Relaxed);
-                let _ = tx.try_send(Stream2Message::Osc52Abort {
-                    transfer_id: tid,
-                    reason: Osc52AbortReason::MissingTerminator,
-                });
+                if state.mark_aborted(tid) {
+                    let _ = tx.try_send(Stream2Message::Osc52Abort {
+                        transfer_id: tid,
+                        reason: Osc52AbortReason::MissingTerminator,
+                    });
+                }
             }
         }
     }
 }
 
-/// Handle a Phase 3/4 authenticated stream over either QUIC or TLS-over-TCP.
-///
-/// `unauth_guard`, if provided, is dropped immediately after authentication finishes so
-/// authenticated sessions never consume unauthenticated connection slots.
+/// Handle a Phase 3/4 authenticated stream with default multiplexed Stream 2 & stderr warnings.
 pub async fn handle_stream_session<R, W>(
-    mut reader: R,
-    mut writer: W,
+    reader: R,
+    writer: W,
     state: Arc<DaemonState>,
     peer_ip: IpAddr,
     auth_timeout: Duration,
@@ -266,16 +449,56 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    handle_stream_session_with_extras(
+        reader,
+        writer,
+        state,
+        peer_ip,
+        auth_timeout,
+        launch,
+        unauth_guard,
+        StreamExtras::default(),
+    )
+    .await
+}
+
+/// Handle a Phase 3/4 authenticated stream over either QUIC (independent uni-stream Stream 2)
+/// or TLS-over-TCP (priority-interleaved Stream 2 gated on LOWAT headroom).
+///
+/// `unauth_guard`, if provided, is dropped immediately after authentication finishes so
+/// authenticated sessions never consume unauthenticated connection slots.
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_stream_session_with_extras<R, W>(
+    mut reader: R,
+    mut writer: W,
+    state: Arc<DaemonState>,
+    peer_ip: IpAddr,
+    auth_timeout: Duration,
+    launch: PtyLaunch,
+    unauth_guard: Option<UnauthConnGuard>,
+    extras: StreamExtras,
+) -> Result<(), ServerError>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let auth_outcome = tokio::time::timeout(
         auth_timeout,
-        negotiate_and_authenticate(&mut reader, &mut writer, &state, peer_ip, &launch),
+        negotiate_and_authenticate(
+            &mut reader,
+            &mut writer,
+            &state,
+            peer_ip,
+            &launch,
+            extras.logger.clone(),
+        ),
     )
     .await;
 
     // Release unauthenticated slot immediately once authentication completes (success or failure).
     drop(unauth_guard);
 
-    let (runtime, conn_seq, is_reconnect, kick_rx) = match auth_outcome {
+    let (runtime, conn_seq, is_reconnect, client_last_received_seq, kick_rx) = match auth_outcome {
         Ok(Ok(ok)) => ok,
         Ok(Err(err)) => {
             state
@@ -302,7 +525,16 @@ where
         .record_success(peer_ip);
 
     let session_id = runtime.session_id;
-    let res = relay_live_session(Arc::clone(&runtime), reader, writer, is_reconnect, kick_rx).await;
+    let res = relay_live_session(
+        Arc::clone(&runtime),
+        reader,
+        writer,
+        is_reconnect,
+        client_last_received_seq,
+        kick_rx,
+        extras,
+    )
+    .await;
 
     let pty_exited = runtime.exit_rx.borrow().is_some();
     if pty_exited {
@@ -334,11 +566,13 @@ async fn negotiate_and_authenticate<R, W>(
     state: &Arc<DaemonState>,
     _peer_ip: IpAddr,
     launch: &PtyLaunch,
+    logger: Option<RotatingLogger>,
 ) -> Result<
     (
         Arc<LiveSessionRuntime>,
         u64,
         bool,
+        Option<u64>,
         oneshot::Receiver<DisconnectReason>,
     ),
     ServerError,
@@ -413,7 +647,8 @@ where
                             return Err(err);
                         }
                     };
-                    let runtime = LiveSessionRuntime::spawn(g.session_id, launch)?;
+                    let runtime =
+                        LiveSessionRuntime::spawn_with_logger(g.session_id, launch, logger)?;
                     state
                         .runtimes
                         .lock()
@@ -452,7 +687,7 @@ where
                 reconnect_key: grant.reconnect_key,
             };
             write_frame_io(writer, StreamId::Primary, &accepted.encode()?).await?;
-            Ok((runtime, grant.conn_seq, is_reconnect, grant.kick_rx))
+            Ok((runtime, grant.conn_seq, is_reconnect, None, grant.kick_rx))
         }
         Stream1Message::AuthReconnect {
             session_id,
@@ -475,18 +710,26 @@ where
             let Some(proof_frame) = read_frame_io(reader).await? else {
                 return Err(ServerError::StreamClosed);
             };
-            let (p_sid, p_gen, p_seq, proof) = match Stream1Message::decode(&proof_frame.payload)? {
-                Stream1Message::AuthReconnect {
-                    session_id,
-                    key_generation,
-                    conn_seq,
-                    proof,
-                } => (session_id, key_generation, conn_seq, proof),
-                _ => {
-                    send_auth_reject(writer, DisconnectReason::AuthRejected).await?;
-                    return Err(ServerError::AuthRejected(DisconnectReason::AuthRejected));
-                }
-            };
+            let (p_sid, p_gen, p_seq, p_last_recv_seq, proof) =
+                match Stream1Message::decode(&proof_frame.payload)? {
+                    Stream1Message::AuthReconnect {
+                        session_id,
+                        key_generation,
+                        conn_seq,
+                        last_received_seq,
+                        proof,
+                    } => (
+                        session_id,
+                        key_generation,
+                        conn_seq,
+                        last_received_seq,
+                        proof,
+                    ),
+                    _ => {
+                        send_auth_reject(writer, DisconnectReason::AuthRejected).await?;
+                        return Err(ServerError::AuthRejected(DisconnectReason::AuthRejected));
+                    }
+                };
             if p_sid != session_id || p_gen != key_generation || p_seq < conn_seq {
                 send_auth_reject(writer, DisconnectReason::AuthRejected).await?;
                 return Err(ServerError::AuthRejected(DisconnectReason::AuthRejected));
@@ -518,7 +761,7 @@ where
                 last_applied_input_seq: last_ack,
             };
             write_frame_io(writer, StreamId::Primary, &ack_msg.encode()?).await?;
-            Ok((runtime, p_seq, true, kick_rx))
+            Ok((runtime, p_seq, true, Some(p_last_recv_seq), kick_rx))
         }
         _ => {
             send_auth_reject(writer, DisconnectReason::AuthRejected).await?;
@@ -541,19 +784,28 @@ async fn relay_live_session<R, W>(
     mut reader: R,
     mut writer: W,
     is_reconnect: bool,
+    client_last_received_seq: Option<u64>,
     mut kick_rx: oneshot::Receiver<DisconnectReason>,
+    extras: StreamExtras,
 ) -> Result<(), ServerError>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let mut ctrl_seq: u64 = 0;
-    let mut cursor = runtime.sent_cursor.load(Ordering::SeqCst);
+    let target_head = runtime.head_seq();
+    let mut cursor = if is_reconnect {
+        client_last_received_seq
+            .unwrap_or_else(|| runtime.sent_cursor.load(Ordering::SeqCst))
+            .min(target_head)
+    } else {
+        runtime.sent_cursor.load(Ordering::SeqCst)
+    };
 
     // Stage 2 (strict order): IS_CATCHUP delta resend + CatchupEnd BEFORE any TIOCSWINSZ.
+    // Starts from client-reported `last_received_seq` so bytes in flight during drop are never lost.
     // Because Osc52Demux runs BEFORE OutputRingBuffer, catchup contains zero OSC 52 bytes.
     if is_reconnect {
-        let target_head = runtime.head_seq();
         while cursor < target_head {
             let chunk = {
                 let rb = runtime
@@ -623,15 +875,62 @@ where
     }
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<Stream1Message>();
-    let (osc52_tx, mut osc52_rx) = mpsc::channel::<Stream2Message>(OSC52_CHANNEL_CAP);
+    let (osc52_tx, osc52_rx) = mpsc::channel::<Stream2Message>(OSC52_CHANNEL_CAP);
     runtime.attach_osc52_sink(osc52_tx);
 
-    // Stage 3: Priority-interleaved downlink (Stream 1 always drains before one Stream 2 chunk).
+    // QUIC uses an independent unidirectional Stream 2 (zero QUIC-level HoLB with Stream 1).
+    let (mut s2_task, mut mux_osc52_rx) = if let Some(conn) = extras.quic_conn {
+        let mut rx = osc52_rx;
+        let task = tokio::spawn(async move {
+            let mut uni_opt: Option<quinn::SendStream> = None;
+            while let Some(msg) = rx.recv().await {
+                let uni = match uni_opt.as_mut() {
+                    Some(u) => u,
+                    None => {
+                        let u = conn.open_uni().await?;
+                        uni_opt = Some(u);
+                        uni_opt.as_mut().expect("just inserted")
+                    }
+                };
+                write_frame_async(uni, StreamId::Clipboard, &msg.encode()?).await?;
+            }
+            if let Some(mut uni) = uni_opt {
+                let _ = uni.finish();
+            }
+            Ok::<(), ServerError>(())
+        });
+        (Some(task), None)
+    } else {
+        (None, Some(osc52_rx))
+    };
+
+    let lowat_probe = extras.lowat_probe;
+
+    // Stage 3: Downlink (Stream 1 always checked for kick first and always drains before Stream 2).
     let dl_rt = Arc::clone(&runtime);
     let mut exit_rx = runtime.exit_rx.clone();
     let mut writer_task = tokio::spawn(async move {
         let mut tx_queue = TcpFrameTxQueue::new();
         loop {
+            // Check kick_rx at the top of EVERY iteration so --force / --kill / --shutdown
+            // never starve behind continuous PTY output floods.
+            match kick_rx.try_recv() {
+                Ok(reason) => {
+                    ctrl_seq += 1;
+                    let dc = Stream1Message::Disconnect { ctrl_seq, reason };
+                    let _ = write_frame_io(&mut writer, StreamId::Primary, &dc.encode()?).await;
+                    return Err(ServerError::AuthRejected(reason));
+                }
+                Err(oneshot::error::TryRecvError::Closed) if exit_rx.borrow().is_none() => {
+                    let reason = DisconnectReason::ReplacedByNewClient;
+                    ctrl_seq += 1;
+                    let dc = Stream1Message::Disconnect { ctrl_seq, reason };
+                    let _ = write_frame_io(&mut writer, StreamId::Primary, &dc.encode()?).await;
+                    return Err(ServerError::AuthRejected(reason));
+                }
+                _ => {}
+            }
+
             while let Ok(msg) = ctrl_rx.try_recv() {
                 tx_queue.enqueue_primary(encode_frame(StreamId::Primary, &msg.encode()?)?);
             }
@@ -689,13 +988,17 @@ where
                 ReadChunk::Empty => {}
             }
 
-            // Enqueue at most one pending Stream 2 chunk if available.
-            if let Ok(s2) = osc52_rx.try_recv() {
+            // On multiplexed streams (TCP fallback / duplex), enqueue at most one pending Stream 2 chunk.
+            if let Some(rx) = mux_osc52_rx.as_mut()
+                && tx_queue.secondary_len() == 0
+                && let Ok(s2) = rx.try_recv()
+            {
                 tx_queue.enqueue_secondary(encode_frame(StreamId::Clipboard, &s2.encode()?)?);
             }
 
-            // Drain Stream 1 first; insert one Stream 2 chunk only when Stream 1 is empty.
-            if let Some(frame_bytes) = tx_queue.pop_next(true) {
+            let lowat_ready = lowat_probe.as_ref().is_none_or(LowatProbe::is_lowat_ready);
+            // Drain Stream 1 first; insert one Stream 2 chunk only when Stream 1 is empty AND LOWAT ready.
+            if let Some(frame_bytes) = tx_queue.pop_next(lowat_ready) {
                 writer.write_all(&frame_bytes).await?;
                 writer.flush().await?;
                 continue;
@@ -712,17 +1015,30 @@ where
                 return Ok::<(), ServerError>(());
             }
 
+            let waiting_lowat =
+                tx_queue.primary_is_empty() && tx_queue.secondary_len() > 0 && !lowat_ready;
             tokio::select! {
                 maybe_ctrl = ctrl_rx.recv() => {
                     if let Some(msg) = maybe_ctrl {
                         tx_queue.enqueue_primary(encode_frame(StreamId::Primary, &msg.encode()?)?);
                     }
                 }
-                maybe_s2 = osc52_rx.recv() => {
+                maybe_s2 = async {
+                    match mux_osc52_rx.as_mut() {
+                        Some(rx) if tx_queue.secondary_len() == 0 => rx.recv().await,
+                        _ => std::future::pending().await,
+                    }
+                } => {
                     if let Some(s2) = maybe_s2 {
                         tx_queue.enqueue_secondary(encode_frame(StreamId::Clipboard, &s2.encode()?)?);
                     }
                 }
+                () = async {
+                    match lowat_probe.as_ref() {
+                        Some(probe) if waiting_lowat => probe.wait_ready().await,
+                        _ => std::future::pending().await,
+                    }
+                } => {}
                 kick = &mut kick_rx => {
                     let reason = kick.unwrap_or(DisconnectReason::ReplacedByNewClient);
                     ctrl_seq += 1;
@@ -746,7 +1062,7 @@ where
             match Stream1Message::decode(&frame.payload)? {
                 Stream1Message::Input { input_seq, data } => {
                     let prev = ul_rt.last_applied_input_seq.load(Ordering::SeqCst);
-                    if input_seq > prev {
+                    if input_seq == prev + 1 {
                         if PtySession::write_all(&master, &data).await.is_err() {
                             break;
                         }
@@ -757,6 +1073,7 @@ where
                             last_applied_input_seq: input_seq,
                         });
                     } else {
+                        // Duplicate (<= prev) OR gap (> prev + 1): never skip a missing seq.
                         let _ = ctrl_tx.send(Stream1Message::InputAck {
                             last_applied_input_seq: prev,
                         });
@@ -786,5 +1103,12 @@ where
         }
     };
     runtime.detach_osc52_sink();
+    if let Some(mut task) = s2_task.take() {
+        if res.is_ok() {
+            // Allow already-queued Stream 2 chunks to flush cleanly on normal exit.
+            let _ = tokio::time::timeout(Duration::from_millis(500), &mut task).await;
+        }
+        task.abort();
+    }
     res
 }

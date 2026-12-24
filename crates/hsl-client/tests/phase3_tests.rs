@@ -65,15 +65,18 @@ fn health_keepalive_backoff_sleep_and_pending_input_buffer() {
 
     // Pending input buffer retains across transient blip and drops only on confirm_dead().
     let mut buf = PendingInputBuffer::new();
-    let s1 = buf.push(b"a".to_vec()).unwrap();
-    let s2 = buf.push(b"b".to_vec()).unwrap();
+    let s1 = buf.push(b"a".to_vec()).unwrap().unwrap();
+    let s2 = buf.push(b"b".to_vec()).unwrap().unwrap();
     assert_eq!((s1, s2), (1, 2));
     buf.ack(1);
     assert_eq!(buf.unacked(), vec![(2, b"b".to_vec())]);
     buf.confirm_dead();
     assert!(buf.is_dead());
     assert!(buf.is_empty());
-    assert_eq!(buf.push(b"c".to_vec()), None);
+    assert_eq!(
+        buf.push(b"c".to_vec()),
+        Err(hsl_client::PendingPushError::Dead)
+    );
 }
 
 #[test]

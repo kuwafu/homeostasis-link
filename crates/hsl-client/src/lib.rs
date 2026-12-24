@@ -21,11 +21,12 @@ pub use error::ClientError;
 pub use escape::{EscapeFilter, EscapeOutcome};
 pub use fallback::{
     ConnectedStream, FallbackConfig, QUIC_FALLBACK_TIMEOUT, ReconnectCredentials, TCP_AUTH_TIMEOUT,
-    TCP_TLS_TIMEOUT, TransportKind, connect_serial_fallback, run_resilient_session,
-    should_reconnect,
+    TCP_TLS_TIMEOUT, TransportKind, connect_serial_fallback, connect_tcp_tls_fallback,
+    run_resilient_session, should_reconnect,
 };
 pub use health::{
-    DEAD_TIMEOUT, KEEPALIVE_ACTIVE, KEEPALIVE_IDLE, PendingInputBuffer, ReconnectBackoff,
+    DEAD_TIMEOUT, KEEPALIVE_ACTIVE, KEEPALIVE_IDLE, MAX_PENDING_INPUT_BYTES,
+    MAX_PENDING_INPUT_CHUNKS, PendingInputBuffer, PendingPushError, ReconnectBackoff,
     SLEEP_JUMP_THRESHOLD, SleepDetector, adaptive_keepalive_interval,
 };
 pub use quic::{parse_pin_hex, run_authenticated_quic_session, run_quic_session};

@@ -55,6 +55,7 @@ pub enum Stream1Message {
         session_id: u64,
         key_generation: u64,
         conn_seq: u64,
+        last_received_seq: u64,
         proof: [u8; PROOF_LEN],
     },
     AuthAccepted {
@@ -140,12 +141,14 @@ impl Stream1Message {
                 session_id,
                 key_generation,
                 conn_seq,
+                last_received_seq,
                 proof,
             } => {
                 buf.push(0x03);
                 buf.extend_from_slice(&session_id.to_be_bytes());
                 buf.extend_from_slice(&key_generation.to_be_bytes());
                 buf.extend_from_slice(&conn_seq.to_be_bytes());
+                buf.extend_from_slice(&last_received_seq.to_be_bytes());
                 buf.extend_from_slice(proof);
             }
             Self::AuthAccepted {
@@ -271,6 +274,7 @@ impl Stream1Message {
                 session_id: r.u64()?,
                 key_generation: r.u64()?,
                 conn_seq: r.u64()?,
+                last_received_seq: r.u64()?,
                 proof: r.fixed::<PROOF_LEN>()?,
             },
             0x04 => Self::AuthAccepted {

@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use hsl_proto::{FRAME_HEADER_LEN, Frame, MAX_FRAME_PAYLOAD_LEN, StreamId, encode_frame};
@@ -42,6 +43,66 @@ pub fn configure_tcp_socket(stream: &TcpStream) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Lightweight TCP writability / LOWAT headroom probe derived from a cloned socket handle.
+#[derive(Clone)]
+pub struct LowatProbe {
+    tcp: Arc<TcpStream>,
+}
+
+impl LowatProbe {
+    /// Clone the underlying socket descriptor so Stream 2 interleaving can query writability
+    /// and kernel unsent bytes after `tokio::io::split(TlsStream)`.
+    pub fn from_tcp(stream: &TcpStream) -> io::Result<Self> {
+        let std_tcp = stream.try_into_std_clone()?;
+        std_tcp.set_nonblocking(true)?;
+        Ok(Self {
+            tcp: Arc::new(TcpStream::from_std(std_tcp)?),
+        })
+    }
+
+    /// Returns `true` when kernel unsent bytes are below `TCP_NOTSENT_LOWAT` (~16 KiB).
+    pub fn is_lowat_ready(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let mut outq: nix::libc::c_int = 0;
+            let rc =
+                unsafe { nix::libc::ioctl(self.tcp.as_raw_fd(), nix::libc::TIOCOUTQ, &mut outq) };
+            if rc == 0 {
+                return outq < TCP_NOTSENT_LOWAT_BYTES;
+            }
+        }
+        true
+    }
+
+    /// Wait until the socket reports writability (or a short fallback interval elapses so
+    /// cached readiness flags never stall Stream 2 draining).
+    pub async fn wait_ready(&self) {
+        let _ = tokio::time::timeout(Duration::from_millis(10), self.tcp.writable()).await;
+    }
+}
+
+trait TcpTryClone {
+    fn try_into_std_clone(&self) -> io::Result<std::net::TcpStream>;
+}
+
+impl TcpTryClone for TcpStream {
+    #[cfg(unix)]
+    fn try_into_std_clone(&self) -> io::Result<std::net::TcpStream> {
+        use std::os::fd::{AsFd, OwnedFd};
+        let dup: OwnedFd = self.as_fd().try_clone_to_owned()?;
+        Ok(std::net::TcpStream::from(dup))
+    }
+
+    #[cfg(not(unix))]
+    fn try_into_std_clone(&self) -> io::Result<std::net::TcpStream> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "LowatProbe unsupported on non-Unix platforms",
+        ))
+    }
 }
 
 /// Priority-aware TCP frame send queue designed for Phase 4 Stream 2 interleaving.

@@ -319,6 +319,7 @@ fn stream1_and_stream2_roundtrip_and_limits() {
             session_id: 42,
             key_generation: 3,
             conn_seq: 9,
+            last_received_seq: 1234,
             proof: [0x55u8; 32],
         },
         Stream1Message::AuthAccepted {

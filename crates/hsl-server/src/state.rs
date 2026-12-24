@@ -219,6 +219,7 @@ pub fn check_linger_warning(logger: &RotatingLogger) {
 /// Simple size-capped rotating logger (`daemon.log` -> `daemon.log.1`, mode `0o600`).
 ///
 /// Callers must never pass secrets or raw terminal byte streams to this logger.
+#[derive(Clone)]
 pub struct RotatingLogger {
     path: PathBuf,
     max_bytes: u64,

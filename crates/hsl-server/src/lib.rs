@@ -31,6 +31,6 @@ pub use limits::{
 pub use ringbuf::{DEFAULT_RING_CAPACITY, GAP_RECOVERY_SEQ, OutputRingBuffer, ReadChunk};
 pub use session::{AttachGrant, MAX_SESSIONS, SessionInfo, SessionManager};
 pub use tcp::{
-    AUTH_WAIT_TIMEOUT, TLS_HANDSHAKE_TIMEOUT, TcpFrameTxQueue, configure_tcp_socket, read_frame_io,
-    write_frame_io,
+    AUTH_WAIT_TIMEOUT, LowatProbe, TLS_HANDSHAKE_TIMEOUT, TcpFrameTxQueue, configure_tcp_socket,
+    read_frame_io, write_frame_io,
 };
