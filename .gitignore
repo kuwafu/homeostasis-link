@@ -1,0 +1,9 @@
+/target/
+*.log
+*.key
+*.pem
+*.crt
+*.sock
+*.lock.pid
+.DS_Store
+Thumbs.db
