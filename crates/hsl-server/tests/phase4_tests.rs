@@ -235,9 +235,9 @@ mod unix_phase4_tests {
         rt.notify.notify_waiters();
 
         let mut saw_gap = false;
-        let mut saw_recovery = false;
+        let mut saw_synthetic_pty_recovery = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while tokio::time::Instant::now() < deadline && (!saw_gap || !saw_recovery) {
+        while tokio::time::Instant::now() < deadline && !saw_gap {
             if let Ok(Ok(Some(frame))) =
                 tokio::time::timeout(Duration::from_millis(500), read_frame_io(&mut cr)).await
                 && frame.stream == StreamId::Primary
@@ -247,14 +247,17 @@ mod unix_phase4_tests {
                         saw_gap = true;
                     }
                     Stream1Message::PtyOutput { data, .. } if data == GAP_RECOVERY_SEQ => {
-                        saw_recovery = true;
+                        saw_synthetic_pty_recovery = true;
                     }
                     _ => {}
                 }
             }
         }
         assert!(saw_gap, "must emit OutputGap on 32 MiB wrap");
-        assert!(saw_recovery, "must emit CAN/ST/SGR0 recovery sequence");
+        assert!(
+            !saw_synthetic_pty_recovery,
+            "server must NOT emit synthetic GAP_RECOVERY_SEQ as PtyOutput"
+        );
 
         rt.terminate();
         drop(cr);

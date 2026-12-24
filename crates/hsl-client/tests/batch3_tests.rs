@@ -42,12 +42,15 @@ fn catchup_filter_strips_extended_queries_only_during_catchup() {
 #[test]
 fn sanitize_control_chars_drops_dangerous_c0_and_preserves_vt_and_utf8() {
     let mut input = vec![
-        0x00, 0x01, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0d, 0x17, 0x18, 0x19, 0x1b, b'[', b'0', b'm',
-        0x7f,
+        0x00, 0x01, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0d, 0x0e, 0x0f, 0x17, 0x18, 0x19, 0x1b, b'[',
+        b'0', b'm', 0x7f,
     ];
     input.extend_from_slice("日本語😀".as_bytes());
     let cleaned = sanitize_control_chars(&input);
-    let mut expected = vec![0x07, 0x08, 0x09, 0x0a, 0x0d, 0x18, 0x1b, b'[', b'0', b'm'];
+    // SO (0x0E) / SI (0x0F) must be preserved for VT100 ACS box-drawing.
+    let mut expected = vec![
+        0x07, 0x08, 0x09, 0x0a, 0x0d, 0x0e, 0x0f, 0x18, 0x1b, b'[', b'0', b'm',
+    ];
     expected.extend_from_slice("日本語😀".as_bytes());
     assert_eq!(cleaned, expected);
 }
@@ -222,9 +225,288 @@ async fn output_gap_resets_client_parsers_without_leaking_stale_prefix() {
     .await;
     assert_eq!(res.unwrap().0, 0);
     assert_eq!(
-        rendered, b"FRESH",
-        "stale pre-gap OSC 52 prefix must be cleared on OutputGap"
+        rendered, b"\x18\x1b\\\x1b[0mFRESH",
+        "OutputGap must emit local recovery sequence and drop stale pre-gap OSC 52 prefix"
     );
+    let _ = srv.await;
+}
+
+fn make_tls_server() -> (CertPin, TlsAcceptor) {
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["hsl.local".to_string()]).expect("rcgen");
+    let cert_der: CertificateDer<'static> = certified.cert.der().clone();
+    let pin = CertPin::from_der(cert_der.as_ref());
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        certified.signing_key.serialize_der(),
+    ));
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut tls_cfg = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+    configure_server_alpn(&mut tls_cfg);
+    (pin, TlsAcceptor::from(Arc::new(tls_cfg)))
+}
+
+async fn read_one_payload<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> Vec<u8> {
+    let mut hdr = [0u8; 5];
+    r.read_exact(&mut hdr).await.unwrap();
+    let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    let mut payload = vec![0u8; len];
+    r.read_exact(&mut payload).await.unwrap();
+    payload
+}
+
+#[tokio::test]
+async fn gap_recovery_does_not_advance_last_received_seq_on_reconnect() {
+    let (pin, acceptor) = make_tls_server();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = tokio::spawn(async move {
+        // Round 1: send OutputGap { next_seq: 100 } then drop connection immediately.
+        let (tcp1, _) = listener.accept().await.unwrap();
+        let mut tls1 = acceptor.accept(tcp1).await.unwrap();
+        let mut hello = [0u8; VersionHello::WIRE_LEN];
+        tls1.read_exact(&mut hello).await.unwrap();
+        tls1.write_all(
+            &VersionAck {
+                accepted: true,
+                server_version: 1,
+            }
+            .encode(),
+        )
+        .await
+        .unwrap();
+        let _auth = read_one_payload(&mut tls1).await;
+        for m in [
+            Stream1Message::AuthAccepted {
+                session_id: 1,
+                key_generation: 1,
+                conn_seq: 1,
+                reconnect_key: SecretKey32::new([0x55; 32]),
+            },
+            Stream1Message::OutputGap {
+                ctrl_seq: 1,
+                next_seq: 100,
+                dropped_bytes: 100,
+                is_catchup: false,
+            },
+        ] {
+            let f = encode_frame(StreamId::Primary, &m.encode().unwrap()).unwrap();
+            tls1.write_all(&f).await.unwrap();
+        }
+        tls1.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(tls1);
+
+        // Round 2: verify client reports last_received_seq == 100 (NOT 107).
+        let (tcp2, _) = listener.accept().await.unwrap();
+        let mut tls2 = acceptor.accept(tcp2).await.unwrap();
+        tls2.read_exact(&mut hello).await.unwrap();
+        tls2.write_all(
+            &VersionAck {
+                accepted: true,
+                server_version: 1,
+            }
+            .encode(),
+        )
+        .await
+        .unwrap();
+        let init = Stream1Message::decode(&read_one_payload(&mut tls2).await).unwrap();
+        match init {
+            Stream1Message::AuthReconnect {
+                last_received_seq, ..
+            } => {
+                assert_eq!(
+                    last_received_seq, 100,
+                    "GAP_RECOVERY_SEQ must NOT advance last_received_seq"
+                );
+            }
+            other => panic!("expected AuthReconnect, got {other:?}"),
+        }
+        let rej = Stream1Message::AuthRejected {
+            reason: hsl_proto::DisconnectReason::SessionEnded,
+        };
+        let f = encode_frame(StreamId::Primary, &rej.encode().unwrap()).unwrap();
+        tls2.write_all(&f).await.unwrap();
+        tls2.flush().await.unwrap();
+    });
+
+    let cfg = FallbackConfig {
+        quic_timeout: Duration::from_millis(120),
+        tcp_tls_timeout: Duration::from_secs(3),
+        tcp_auth_timeout: Duration::from_secs(3),
+        dead_timeout: Duration::from_secs(3),
+    };
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let mut rendered = Vec::new();
+    let _ = run_resilient_session(
+        addr,
+        pin,
+        SecretBytes::from_slice(b"tok"),
+        false,
+        cfg,
+        rx,
+        |chunk| {
+            rendered.extend_from_slice(chunk);
+            Ok(())
+        },
+        || None,
+        |_| {},
+    )
+    .await;
+    assert_eq!(rendered, b"\x18\x1b\\\x1b[0m");
+    let _ = srv.await;
+}
+
+#[tokio::test]
+async fn input_during_catchup_is_held_and_sent_in_order_after_catchup_end() {
+    let (pin, acceptor) = make_tls_server();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx_in, rx_in) = mpsc::unbounded_channel();
+    let tx_trigger = tx_in.clone();
+
+    let srv = tokio::spawn(async move {
+        // Round 1: receive seq=1 ("a") WITHOUT acking it, then disconnect.
+        let (tcp1, _) = listener.accept().await.unwrap();
+        let mut tls1 = acceptor.accept(tcp1).await.unwrap();
+        let mut hello = [0u8; VersionHello::WIRE_LEN];
+        tls1.read_exact(&mut hello).await.unwrap();
+        tls1.write_all(
+            &VersionAck {
+                accepted: true,
+                server_version: 1,
+            }
+            .encode(),
+        )
+        .await
+        .unwrap();
+        let _auth = read_one_payload(&mut tls1).await;
+        let ok = Stream1Message::AuthAccepted {
+            session_id: 1,
+            key_generation: 1,
+            conn_seq: 1,
+            reconnect_key: SecretKey32::new([0x66; 32]),
+        };
+        tls1.write_all(&encode_frame(StreamId::Primary, &ok.encode().unwrap()).unwrap())
+            .await
+            .unwrap();
+        tls1.flush().await.unwrap();
+        tx_trigger.send(b"a".to_vec()).unwrap();
+        let first_in = Stream1Message::decode(&read_one_payload(&mut tls1).await).unwrap();
+        assert!(matches!(
+            first_in,
+            Stream1Message::Input { input_seq: 1, .. }
+        ));
+        drop(tls1);
+
+        // Round 2: pause before CatchupEnd while user types "b"; verify NO Input arrives before CatchupEnd.
+        let (tcp2, _) = listener.accept().await.unwrap();
+        let mut tls2 = acceptor.accept(tcp2).await.unwrap();
+        tls2.read_exact(&mut hello).await.unwrap();
+        tls2.write_all(
+            &VersionAck {
+                accepted: true,
+                server_version: 1,
+            }
+            .encode(),
+        )
+        .await
+        .unwrap();
+        let _init = read_one_payload(&mut tls2).await;
+        let ch = Stream1Message::AuthChallenge {
+            nonce: [0x11; 32],
+            session_id: 1,
+            key_generation: 1,
+        };
+        tls2.write_all(&encode_frame(StreamId::Primary, &ch.encode().unwrap()).unwrap())
+            .await
+            .unwrap();
+        let _proof = read_one_payload(&mut tls2).await;
+        let ack = Stream1Message::InputAck {
+            last_applied_input_seq: 0,
+        };
+        tls2.write_all(&encode_frame(StreamId::Primary, &ack.encode().unwrap()).unwrap())
+            .await
+            .unwrap();
+        let catchup_data = Stream1Message::PtyOutput {
+            seq: 0,
+            is_catchup: true,
+            data: b"old".to_vec(),
+        };
+        tls2.write_all(&encode_frame(StreamId::Primary, &catchup_data.encode().unwrap()).unwrap())
+            .await
+            .unwrap();
+        tls2.flush().await.unwrap();
+
+        // User types "b" while CatchupEnd has NOT been sent yet.
+        tx_trigger.send(b"b".to_vec()).unwrap();
+        let premature =
+            tokio::time::timeout(Duration::from_millis(120), read_one_payload(&mut tls2)).await;
+        assert!(
+            premature.is_err(),
+            "client MUST hold normal input until CatchupEnd"
+        );
+
+        let end = Stream1Message::CatchupEnd {
+            ctrl_seq: 1,
+            head_seq: 3,
+        };
+        tls2.write_all(&encode_frame(StreamId::Primary, &end.encode().unwrap()).unwrap())
+            .await
+            .unwrap();
+        tls2.flush().await.unwrap();
+
+        let in1 = Stream1Message::decode(&read_one_payload(&mut tls2).await).unwrap();
+        let in2 = Stream1Message::decode(&read_one_payload(&mut tls2).await).unwrap();
+        assert_eq!(
+            in1,
+            Stream1Message::Input {
+                input_seq: 1,
+                data: b"a".to_vec()
+            }
+        );
+        assert_eq!(
+            in2,
+            Stream1Message::Input {
+                input_seq: 2,
+                data: b"b".to_vec()
+            }
+        );
+
+        let exit = Stream1Message::SessionExited {
+            ctrl_seq: 2,
+            exit_code: 0,
+        };
+        tls2.write_all(&encode_frame(StreamId::Primary, &exit.encode().unwrap()).unwrap())
+            .await
+            .unwrap();
+        tls2.flush().await.unwrap();
+    });
+
+    let cfg = FallbackConfig {
+        quic_timeout: Duration::from_millis(120),
+        tcp_tls_timeout: Duration::from_secs(3),
+        tcp_auth_timeout: Duration::from_secs(3),
+        dead_timeout: Duration::from_secs(3),
+    };
+    let res = run_resilient_session(
+        addr,
+        pin,
+        SecretBytes::from_slice(b"tok"),
+        false,
+        cfg,
+        rx_in,
+        |_| Ok(()),
+        || None,
+        |_| {},
+    )
+    .await;
+    assert_eq!(res.unwrap().0, 0);
     let _ = srv.await;
 }
 

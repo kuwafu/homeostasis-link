@@ -188,13 +188,13 @@ impl CatchupQueryFilter {
     }
 }
 
-/// Strip dangerous raw C0 control bytes (`0x00..=0x06`, `0x0E..=0x17`, `0x19..=0x1A`, `0x1C..=0x1F`)
+/// Strip dangerous raw C0 control bytes (`0x00..=0x06`, `0x10..=0x17`, `0x19..=0x1A`, `0x1C..=0x1F`)
 /// and DEL (`0x7F`) while preserving all legitimate VT controls (`BEL`, `BS`, `HT`, `LF`, `VT`,
-/// `FF`, `CR`, `CAN`, `ESC`) and all UTF-8 bytes (`0x80..=0xFF`).
+/// `FF`, `CR`, `SO`, `SI`, `CAN`, `ESC`) and all UTF-8 bytes (`0x80..=0xFF`).
 pub fn sanitize_control_chars(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
     for &b in input {
-        let drop_byte = matches!(b, 0x00..=0x06 | 0x0e..=0x17 | 0x19..=0x1a | 0x1c..=0x1f | 0x7f);
+        let drop_byte = matches!(b, 0x00..=0x06 | 0x10..=0x17 | 0x19..=0x1a | 0x1c..=0x1f | 0x7f);
         if !drop_byte {
             out.push(b);
         }

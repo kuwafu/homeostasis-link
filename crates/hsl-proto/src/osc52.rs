@@ -35,6 +35,7 @@ pub struct DemuxOutput {
 enum DcsKind {
     None,
     Tmux,
+    /// GNU `screen` DCS passthrough (ST termination uses single-ST semantics).
     Screen,
 }
 
@@ -151,6 +152,12 @@ pub struct Osc52Demux {
     /// Remaining expected UTF-8 continuation bytes (`0x80..=0xBF`) so multi-byte text
     /// containing `0x90`/`0x9C`/`0x9D` (e.g. `ぐ`/`ぜ`/`そ`/`〜`) is never misread as C1.
     utf8_rem: u8,
+    /// Set when a standalone `0xC2` lead byte is held for 1 byte to detect UTF-8-encoded C1
+    /// (`0xC2 0x90` / `0xC2 0x9C` / `0xC2 0x9D`) without affecting `0xC2 0xA0..=0xBF` symbols.
+    pending_c2: bool,
+    /// Tracks whether the current prefix started from `0xC2 0x90` / `0xC2 0x9D` so non-OSC-52
+    /// replay restores the exact original `0xC2` prefix byte.
+    raw_c2_lead: bool,
 }
 
 impl Osc52Demux {
@@ -168,6 +175,8 @@ impl Osc52Demux {
             seq_started_at: None,
             overflow_reported: false,
             utf8_rem: 0,
+            pending_c2: false,
+            raw_c2_lead: false,
         }
     }
 
@@ -194,6 +203,31 @@ impl Osc52Demux {
     pub fn feed(&mut self, input: &[u8], now: Instant) -> DemuxOutput {
         let mut out = DemuxOutput::default();
         for &b in input {
+            if self.pending_c2 {
+                self.pending_c2 = false;
+                self.utf8_rem = 0;
+                if matches!(b, 0x90 | 0x9c | 0x9d) {
+                    // Valid UTF-8-encoded C1 control (`0xC2 0x90/0x9C/0x9D`).
+                    if self.state == State::Ground {
+                        self.raw_c2_lead = true;
+                    }
+                    self.step(b, false, now, &mut out);
+                    continue;
+                }
+                // Not C1 (e.g. `0xC2 0xA9` '©'): flush the held `0xC2` verbatim, then continue.
+                self.step(0xc2, false, now, &mut out);
+                let is_utf8_cont = (0x80..=0xbf).contains(&b);
+                if !is_utf8_cont {
+                    self.utf8_rem = utf8_cont_len(b);
+                }
+                self.step(b, is_utf8_cont, now, &mut out);
+                continue;
+            }
+            if self.utf8_rem == 0 && b == 0xc2 {
+                self.pending_c2 = true;
+                self.utf8_rem = 1;
+                continue;
+            }
             let is_utf8_cont = self.consume_utf8_cont(b);
             self.step(b, is_utf8_cont, now, &mut out);
         }
@@ -231,6 +265,7 @@ impl Osc52Demux {
                     self.selection_len = 0;
                     self.payload.clear();
                     self.overflow_reported = false;
+                    self.raw_c2_lead = false;
                     self.state = State::Selection { dcs: spec.dcs };
                 } else if OSC52_PREFIXES
                     .iter()
@@ -240,14 +275,21 @@ impl Osc52Demux {
                 } else {
                     // Not OSC 52 (e.g. non-OSC-52 DCS, CSI, plain OSC 0/2): flush raw bytes as-is.
                     let mut replay = std::mem::take(&mut self.raw_buf);
+                    let had_c2 = std::mem::take(&mut self.raw_c2_lead);
                     if !is_utf8_cont && is_seq_lead(b) {
                         // Last byte starts a potential new escape sequence; emit everything before it.
                         replay.pop();
+                        if had_c2 {
+                            out.passthrough.push(0xc2);
+                        }
                         out.passthrough.extend_from_slice(&replay);
                         self.raw_buf.push(b);
                         self.state = State::Prefix;
                         self.seq_started_at = Some(now);
                     } else {
+                        if had_c2 {
+                            out.passthrough.push(0xc2);
+                        }
                         out.passthrough.extend_from_slice(&replay);
                         self.reset_to_ground();
                     }
@@ -445,6 +487,8 @@ impl Osc52Demux {
         self.seq_started_at = None;
         self.overflow_reported = false;
         self.utf8_rem = 0;
+        self.pending_c2 = false;
+        self.raw_c2_lead = false;
     }
 }
 

@@ -140,3 +140,43 @@ fn utf8_japanese_continuation_bytes_never_trigger_c1_in_ground_or_payload() {
         }]
     );
 }
+
+#[test]
+fn osc52_demux_handles_utf8_c1_without_affecting_c2_symbols_or_japanese() {
+    let now = Instant::now();
+
+    // UTF-8-encoded C1 OSC 52 Read(?) must be blocked (even split byte-by-byte).
+    for raw in [
+        &b"A\xc2\x9d52;c;?\xc2\x9cB"[..],
+        b"A\xc2\x90\xc2\x9d52;c;?\xc2\x9cB",
+    ] {
+        let mut demux = Osc52Demux::new();
+        let mut pt = Vec::new();
+        let mut events = Vec::new();
+        for &b in raw {
+            let out = demux.feed(&[b], now);
+            pt.extend_from_slice(&out.passthrough);
+            events.extend(out.events);
+        }
+        assert_eq!(pt, b"AB", "UTF-8 C1 read leaked for {raw:?}");
+        assert_eq!(events, vec![Osc52Event::ReadBlocked], "for {raw:?}");
+        assert!(!demux.in_sequence());
+    }
+
+    // Non-OSC-52 UTF-8 C1 sequence passes through verbatim with original 0xC2 prefix intact.
+    let non_osc52 = b"\xc2\x9d0;title\x07";
+    let mut demux = Osc52Demux::new();
+    let out = demux.feed(non_osc52, now);
+    assert_eq!(out.passthrough, non_osc52);
+    assert!(out.events.is_empty());
+
+    // 0xC2 symbols (©, °, ±) and Japanese (ぐぜそ〜) pass through completely intact.
+    let text = "©°±ぐぜそ〜".as_bytes();
+    let mut pt = Vec::new();
+    for &b in text {
+        let out = demux.feed(&[b], now);
+        pt.extend_from_slice(&out.passthrough);
+        assert!(out.events.is_empty());
+    }
+    assert_eq!(pt, text);
+}

@@ -398,6 +398,8 @@ fn process_ipc_request(state: &DaemonState, req: IpcRequest) -> IpcResponse {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&session_id)
             {
+                // Allow writer_task a brief window to flush Disconnect { SessionEnded }.
+                std::thread::sleep(Duration::from_millis(100));
                 rt.terminate();
             }
             IpcResponse::Killed { found }

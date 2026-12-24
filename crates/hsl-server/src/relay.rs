@@ -364,18 +364,29 @@ pub fn dispatch_osc52_event_with_state(
                         }
                         break;
                     }
-                    if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(msg) {
-                        if state.mark_aborted(tid) {
-                            state.queue_full_active = true;
+                    match tx.try_send(msg) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            if state.mark_aborted(tid) {
+                                state.queue_full_active = true;
+                                state.log_throttled(
+                                    logger,
+                                    &format!(
+                                        "hsl-server: warning: Stream 2 queue full; aborting OSC 52 transfer {tid}"
+                                    ),
+                                    now,
+                                );
+                            }
+                            break;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
                             state.log_throttled(
                                 logger,
-                                &format!(
-                                    "hsl-server: warning: Stream 2 queue full; aborting OSC 52 transfer {tid}"
-                                ),
+                                "hsl-server: warning: Stream 2 channel closed; OSC 52 write dropped",
                                 now,
                             );
+                            break;
                         }
-                        break;
                     }
                 }
             }
@@ -392,15 +403,25 @@ pub fn dispatch_osc52_event_with_state(
             let guard = sink
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(tx) = guard.as_ref()
-                && !state.queue_full_active
-            {
-                let tid = tid_counter.fetch_add(1, Ordering::Relaxed);
-                if state.mark_aborted(tid) {
-                    let _ = tx.try_send(Stream2Message::Osc52Abort {
-                        transfer_id: tid,
-                        reason: Osc52AbortReason::SizeLimitExceeded,
-                    });
+            if let Some(tx) = guard.as_ref() {
+                if tx.capacity() > 1 {
+                    state.queue_full_active = false;
+                }
+                if !state.queue_full_active {
+                    let tid = tid_counter.fetch_add(1, Ordering::Relaxed);
+                    if state.mark_aborted(tid)
+                        && let Err(mpsc::error::TrySendError::Closed(_)) =
+                            tx.try_send(Stream2Message::Osc52Abort {
+                                transfer_id: tid,
+                                reason: Osc52AbortReason::SizeLimitExceeded,
+                            })
+                    {
+                        state.log_throttled(
+                            logger,
+                            "hsl-server: warning: Stream 2 channel closed; Osc52Abort dropped",
+                            now,
+                        );
+                    }
                 }
             }
         }
@@ -420,15 +441,25 @@ pub fn dispatch_osc52_event_with_state(
             let guard = sink
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(tx) = guard.as_ref()
-                && !state.queue_full_active
-            {
-                let tid = tid_counter.fetch_add(1, Ordering::Relaxed);
-                if state.mark_aborted(tid) {
-                    let _ = tx.try_send(Stream2Message::Osc52Abort {
-                        transfer_id: tid,
-                        reason: Osc52AbortReason::MissingTerminator,
-                    });
+            if let Some(tx) = guard.as_ref() {
+                if tx.capacity() > 1 {
+                    state.queue_full_active = false;
+                }
+                if !state.queue_full_active {
+                    let tid = tid_counter.fetch_add(1, Ordering::Relaxed);
+                    if state.mark_aborted(tid)
+                        && let Err(mpsc::error::TrySendError::Closed(_)) =
+                            tx.try_send(Stream2Message::Osc52Abort {
+                                transfer_id: tid,
+                                reason: Osc52AbortReason::MissingTerminator,
+                            })
+                    {
+                        state.log_throttled(
+                            logger,
+                            "hsl-server: warning: Stream 2 channel closed; Osc52Abort dropped",
+                            now,
+                        );
+                    }
                 }
             }
         }
@@ -831,10 +862,12 @@ where
                 ReadChunk::Gap {
                     next_seq,
                     dropped_bytes,
-                    recovery_prefix,
+                    recovery_prefix: _,
                 } => {
                     cursor = next_seq;
                     ctrl_seq += 1;
+                    // Client emits the synthetic recovery sequence locally on OutputGap
+                    // so `last_received_seq` never advances past real ring-buffer bytes.
                     let gap = Stream1Message::OutputGap {
                         ctrl_seq,
                         next_seq,
@@ -842,12 +875,6 @@ where
                         is_catchup: true,
                     };
                     write_frame_io(&mut writer, StreamId::Primary, &gap.encode()?).await?;
-                    let reset = Stream1Message::PtyOutput {
-                        seq: next_seq,
-                        is_catchup: true,
-                        data: recovery_prefix.to_vec(),
-                    };
-                    write_frame_io(&mut writer, StreamId::Primary, &reset.encode()?).await?;
                 }
                 ReadChunk::Empty => break,
             }
@@ -879,21 +906,37 @@ where
     let (osc52_tx, osc52_rx) = mpsc::channel::<Stream2Message>(OSC52_CHANNEL_CAP);
     runtime.attach_osc52_sink(osc52_tx);
 
+    let s2_logger = extras.logger.clone();
     // QUIC uses an independent unidirectional Stream 2 (zero QUIC-level HoLB with Stream 1).
     let (mut s2_task, mut mux_osc52_rx) = if let Some(conn) = extras.quic_conn {
         let mut rx = osc52_rx;
+        let task_logger = s2_logger.clone();
         let task = tokio::spawn(async move {
             let mut uni_opt: Option<quinn::SendStream> = None;
             while let Some(msg) = rx.recv().await {
-                let uni = match uni_opt.as_mut() {
-                    Some(u) => u,
-                    None => {
-                        let u = conn.open_uni().await?;
-                        uni_opt = Some(u);
-                        uni_opt.as_mut().expect("just inserted")
+                if uni_opt.is_none() {
+                    match conn.open_uni().await {
+                        Ok(u) => uni_opt = Some(u),
+                        Err(err) => {
+                            log_warn(
+                                task_logger.as_ref(),
+                                &format!("hsl-server: Stream 2 open_uni failed: {err}"),
+                            );
+                            return Err(ServerError::Connection(err));
+                        }
                     }
-                };
-                write_frame_async(uni, StreamId::Clipboard, &msg.encode()?).await?;
+                }
+                let encoded = msg.encode()?;
+                let uni = uni_opt.as_mut().expect("just opened");
+                if let Err(err) = write_frame_async(uni, StreamId::Clipboard, &encoded).await {
+                    log_warn(
+                        task_logger.as_ref(),
+                        &format!(
+                            "hsl-server: Stream 2 uni-stream write failed ({err}); reopening on next transfer"
+                        ),
+                    );
+                    uni_opt = None;
+                }
             }
             if let Some(mut uni) = uni_opt {
                 let _ = uni.finish();
@@ -967,11 +1010,13 @@ where
                 ReadChunk::Gap {
                     next_seq,
                     dropped_bytes,
-                    recovery_prefix,
+                    recovery_prefix: _,
                 } => {
                     cursor = next_seq;
                     dl_rt.sent_cursor.store(cursor, Ordering::SeqCst);
                     ctrl_seq += 1;
+                    // Client emits the synthetic recovery sequence locally on OutputGap
+                    // so `last_received_seq` never advances past real ring-buffer bytes.
                     let gap = Stream1Message::OutputGap {
                         ctrl_seq,
                         next_seq,
@@ -979,12 +1024,6 @@ where
                         is_catchup: false,
                     };
                     tx_queue.enqueue_primary(encode_frame(StreamId::Primary, &gap.encode()?)?);
-                    let reset = Stream1Message::PtyOutput {
-                        seq: next_seq,
-                        is_catchup: false,
-                        data: recovery_prefix.to_vec(),
-                    };
-                    tx_queue.enqueue_primary(encode_frame(StreamId::Primary, &reset.encode()?)?);
                 }
                 ReadChunk::Empty => {}
             }
@@ -1107,7 +1146,21 @@ where
     if let Some(mut task) = s2_task.take() {
         if res.is_ok() {
             // Allow already-queued Stream 2 chunks to flush cleanly on normal exit.
-            let _ = tokio::time::timeout(Duration::from_millis(500), &mut task).await;
+            match tokio::time::timeout(Duration::from_millis(500), &mut task).await {
+                Ok(Ok(Err(err))) => {
+                    log_warn(
+                        s2_logger.as_ref(),
+                        &format!("hsl-server: Stream 2 task exited with error: {err}"),
+                    );
+                }
+                Ok(Err(join_err)) => {
+                    log_warn(
+                        s2_logger.as_ref(),
+                        &format!("hsl-server: Stream 2 task panicked: {join_err}"),
+                    );
+                }
+                _ => {}
+            }
         }
         task.abort();
     }

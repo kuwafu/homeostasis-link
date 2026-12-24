@@ -171,6 +171,96 @@ mod batch3_regression_tests {
         configure_tcp_socket(&client).unwrap();
         let probe = LowatProbe::from_tcp(&client).unwrap();
         assert!(probe.is_lowat_ready());
+
+        // Verify wait_ready() sleeps instead of returning immediately on cached WRITABLE.
+        let start = Instant::now();
+        probe.wait_ready().await;
+        assert!(
+            start.elapsed() >= Duration::from_millis(4),
+            "wait_ready must yield/sleep to prevent CPU spin"
+        );
         let _ = accept.await;
+    }
+
+    #[test]
+    fn queue_full_active_clears_on_overflow_and_logs_closed_channel() {
+        use hsl_proto::{OSC52_CHUNK_MAX_BYTES, Osc52AbortReason, Osc52Event, Stream2Message};
+        use hsl_server::relay::{Osc52DispatchState, dispatch_osc52_event_with_state};
+        use std::fs;
+        use std::sync::atomic::AtomicU64;
+        use tokio::sync::mpsc;
+
+        let log_path = std::env::temp_dir().join(format!(
+            "hsl-b3-s2-{}-{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_file(&log_path);
+        let logger = RotatingLogger::new(log_path.clone());
+
+        let (tx, mut rx) = mpsc::channel(2);
+        let sink = Mutex::new(Some(tx));
+        let tid_counter = AtomicU64::new(1);
+        let mut dstate = Osc52DispatchState::new();
+
+        // Trigger queue_full_active.
+        dispatch_osc52_event_with_state(
+            Osc52Event::Write {
+                payload: vec![b'A'; OSC52_CHUNK_MAX_BYTES * 3],
+            },
+            &sink,
+            &tid_counter,
+            &mut dstate,
+            Some(&logger),
+        );
+        let _ = rx.try_recv().unwrap();
+        let _ = rx.try_recv().unwrap();
+        assert!(rx.try_recv().is_err());
+
+        // Queue is now empty (capacity == 2 > 1); WriteOverflow MUST clear queue_full_active and emit Osc52Abort.
+        dispatch_osc52_event_with_state(
+            Osc52Event::WriteOverflow { max_bytes: 8 },
+            &sink,
+            &tid_counter,
+            &mut dstate,
+            Some(&logger),
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Stream2Message::Osc52Abort {
+                reason: Osc52AbortReason::SizeLimitExceeded,
+                ..
+            })
+        ));
+
+        // Closed receiver must log a throttled warning (never silently vanish).
+        drop(rx);
+        let log_closed_path = std::env::temp_dir().join(format!(
+            "hsl-b3-s2-closed-{}-{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_file(&log_closed_path);
+        let closed_logger = RotatingLogger::new(log_closed_path.clone());
+        let mut dstate2 = Osc52DispatchState::new();
+        dispatch_osc52_event_with_state(
+            Osc52Event::Write {
+                payload: b"hello".to_vec(),
+            },
+            &sink,
+            &tid_counter,
+            &mut dstate2,
+            Some(&closed_logger),
+        );
+        let contents = fs::read_to_string(&log_closed_path).expect("closed channel must log");
+        assert!(contents.contains("Stream 2 channel closed"));
+        let _ = fs::remove_file(&log_path);
+        let _ = fs::remove_file(&log_closed_path);
     }
 }

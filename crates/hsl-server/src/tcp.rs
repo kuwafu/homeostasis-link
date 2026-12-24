@@ -88,10 +88,12 @@ impl LowatProbe {
         true
     }
 
-    /// Wait until the socket reports writability (or a short fallback interval elapses so
-    /// cached readiness flags never stall Stream 2 draining).
+    /// Sleep briefly before re-checking `TCP_INFO` (`tcpi_notsent_bytes`).
+    ///
+    /// Avoids busy-spinning on a cloned socket descriptor whose cached Tokio `WRITABLE`
+    /// flag is never cleared by `try_write`.
     pub async fn wait_ready(&self) {
-        let _ = tokio::time::timeout(Duration::from_millis(10), self.tcp.writable()).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 

@@ -31,6 +31,9 @@ use crate::terminal::{RESIZE_POLL_INTERVAL, TerminalSize};
 /// Default QUIC no-response window before explicit cancel and serial TLS-TCP fallback (2.5 s).
 pub const QUIC_FALLBACK_TIMEOUT: Duration = Duration::from_millis(2500);
 
+/// Local synthetic recovery sequence emitted after `OutputGap` (never counted in `last_received_seq`).
+const GAP_RECOVERY_SEQ: &[u8] = b"\x18\x1b\\\x1b[0m";
+
 /// First fallback timeout stage: TLS 1.3 handshake over TCP (5 s).
 pub const TCP_TLS_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -635,20 +638,16 @@ where
     }
 
     // Spawn independent unidirectional Stream 2 reader for QUIC connections.
+    // Reads accepted uni-streams serially to preserve strict chunk ordering and clean abort().
     let (mut s2_rx, s2_task) = if let Some(conn) = quic_conn {
         let (tx, rx) = mpsc::channel::<Frame>(64);
         let task = tokio::spawn(async move {
             while let Ok(mut uni) = conn.accept_uni().await {
-                let tx_stream = tx.clone();
-                tokio::spawn(async move {
-                    while let Ok(Some(frame)) = read_frame_io(&mut uni).await {
-                        if frame.stream == StreamId::Clipboard
-                            && tx_stream.send(frame).await.is_err()
-                        {
-                            break;
-                        }
+                while let Ok(Some(frame)) = read_frame_io(&mut uni).await {
+                    if frame.stream == StreamId::Clipboard && tx.send(frame).await.is_err() {
+                        return;
                     }
-                });
+                }
             }
         });
         (Some(rx), Some(task))
@@ -711,6 +710,8 @@ where
                                 client_osc52_guard.reset();
                                 catchup_filter.reset();
                                 batcher.reset();
+                                // Emit synthetic CAN/ST/SGR0 reset locally without advancing `last_received_seq`.
+                                write_out(GAP_RECOVERY_SEQ)?;
                                 if is_catchup && !catchup_filter.is_active() {
                                     catchup_filter.set_active(true);
                                 }
@@ -720,10 +721,11 @@ where
                                     *last_received_seq = head_seq;
                                 }
                                 let rem = catchup_filter.set_active(false);
-                                if !rem.is_empty()
-                                    && let Some(chunk) = batcher.push(&rem, Instant::now())
-                                {
-                                    write_out(&chunk)?;
+                                if !rem.is_empty() {
+                                    let clean_rem = sanitize_control_chars(&rem);
+                                    if let Some(chunk) = batcher.push(&clean_rem, Instant::now()) {
+                                        write_out(&chunk)?;
+                                    }
                                 }
                                 // Strict order step 3: ONLY AFTER CatchupEnd do we mark the
                                 // reconnect healthy, send TIOCSWINSZ, and replay unacked inputs.
@@ -812,8 +814,15 @@ where
                             EscapeOutcome::Forward(bytes) => {
                                 match pending_inputs.push(bytes.clone()) {
                                     Ok(Some(seq)) => {
-                                        let msg = Stream1Message::Input { input_seq: seq, data: bytes };
-                                        write_frame_io(&mut writer, StreamId::Primary, &msg.encode()?).await?;
+                                        // Hold normal input until CatchupEnd completes so we never
+                                        // send out-of-order seq numbers ahead of unacked replays.
+                                        if catchup_complete {
+                                            let msg = Stream1Message::Input {
+                                                input_seq: seq,
+                                                data: bytes,
+                                            };
+                                            write_frame_io(&mut writer, StreamId::Primary, &msg.encode()?).await?;
+                                        }
                                     }
                                     Ok(None) => {}
                                     Err(PendingPushError::Overflow) => {
@@ -829,7 +838,11 @@ where
                                 }
                             }
                             EscapeOutcome::Disconnect { forward_before_disconnect } => {
-                                if let Ok(Some(seq)) = pending_inputs.push(forward_before_disconnect.clone()) {
+                                // Emergency `Enter -> ~.` works even while `!catchup_complete`.
+                                if catchup_complete
+                                    && let Ok(Some(seq)) =
+                                        pending_inputs.push(forward_before_disconnect.clone())
+                                {
                                     let msg = Stream1Message::Input {
                                         input_seq: seq,
                                         data: forward_before_disconnect,
