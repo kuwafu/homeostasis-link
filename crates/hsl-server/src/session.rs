@@ -189,6 +189,17 @@ impl SessionManager {
         }
     }
 
+    /// Remove a session only if `conn_seq` is still the latest connection (prevents races on reconnect).
+    pub fn remove_if_current(&mut self, session_id: u64, conn_seq: u64) -> bool {
+        if let Some(rec) = self.sessions.get(&session_id)
+            && rec.conn_seq == conn_seq
+        {
+            self.sessions.remove(&session_id);
+            return true;
+        }
+        false
+    }
+
     pub fn list_sessions(&self) -> Vec<SessionInfo> {
         let mut items: Vec<SessionInfo> = self
             .sessions

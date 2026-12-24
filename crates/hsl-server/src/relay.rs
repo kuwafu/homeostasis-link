@@ -14,6 +14,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use crate::daemon::DaemonState;
 use crate::error::ServerError;
 use crate::kitty::KittyTracker;
+use crate::limits::UnauthConnGuard;
 use crate::pty::{PtyLaunch, PtySession};
 use crate::ringbuf::{OutputRingBuffer, ReadChunk};
 use crate::tcp::{TcpFrameTxQueue, read_frame_io, write_frame_io};
@@ -249,6 +250,9 @@ pub fn dispatch_osc52_event(
 }
 
 /// Handle a Phase 3/4 authenticated stream over either QUIC or TLS-over-TCP.
+///
+/// `unauth_guard`, if provided, is dropped immediately after authentication finishes so
+/// authenticated sessions never consume unauthenticated connection slots.
 pub async fn handle_stream_session<R, W>(
     mut reader: R,
     mut writer: W,
@@ -256,6 +260,7 @@ pub async fn handle_stream_session<R, W>(
     peer_ip: IpAddr,
     auth_timeout: Duration,
     launch: PtyLaunch,
+    unauth_guard: Option<UnauthConnGuard>,
 ) -> Result<(), ServerError>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -266,6 +271,9 @@ where
         negotiate_and_authenticate(&mut reader, &mut writer, &state, peer_ip, &launch),
     )
     .await;
+
+    // Release unauthenticated slot immediately once authentication completes (success or failure).
+    drop(unauth_guard);
 
     let (runtime, conn_seq, is_reconnect, kick_rx) = match auth_outcome {
         Ok(Ok(ok)) => ok,
@@ -294,13 +302,29 @@ where
         .record_success(peer_ip);
 
     let session_id = runtime.session_id;
-    let res = relay_live_session(runtime, reader, writer, is_reconnect, kick_rx).await;
+    let res = relay_live_session(Arc::clone(&runtime), reader, writer, is_reconnect, kick_rx).await;
 
-    state
-        .sessions
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .mark_detached(session_id, conn_seq);
+    let pty_exited = runtime.exit_rx.borrow().is_some();
+    if pty_exited {
+        let removed = state
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove_if_current(session_id, conn_seq);
+        if removed {
+            state
+                .runtimes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&session_id);
+        }
+    } else {
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mark_detached(session_id, conn_seq);
+    }
     res
 }
 
@@ -363,6 +387,12 @@ where
                 }
             };
 
+            // Never allow client-claimed `force: true` to escalate a non-force token.
+            if force && !token_force {
+                send_auth_reject(writer, DisconnectReason::AuthRejected).await?;
+                return Err(ServerError::AuthRejected(DisconnectReason::AuthRejected));
+            }
+
             let new_key = state
                 .auth
                 .lock()
@@ -396,7 +426,7 @@ where
                         .sessions
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .attach_with_token(sid, token_force || force, new_key);
+                        .attach_with_token(sid, token_force, new_key);
                     match g {
                         Ok(g) => (g, true),
                         Err(reason) => {

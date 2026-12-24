@@ -59,6 +59,57 @@ fn stream2_8mib_lossless_roundtrip_and_over_limit_abort() {
 }
 
 #[test]
+fn osc52_reassembler_limits_in_flight_and_prunes_ttl() {
+    use std::time::{Duration, Instant};
+
+    use hsl_client::clipboard::MAX_IN_FLIGHT_OSC52;
+    use hsl_proto::MAX_OSC52_WIRE_BYTES;
+
+    let mut reassembler =
+        Osc52Reassembler::with_limits(MAX_IN_FLIGHT_OSC52, Duration::from_secs(5));
+    let t0 = Instant::now();
+
+    // Claim huge total_len on 1-byte chunks: must stay bounded by max_in_flight without OOM.
+    for tid in 1..=2 {
+        let msg = Stream2Message::Osc52Chunk {
+            transfer_id: tid,
+            offset: 0,
+            total_len: MAX_OSC52_WIRE_BYTES,
+            data: vec![b'A'],
+        };
+        assert_eq!(reassembler.feed_at(msg, t0), Ok(None));
+    }
+    assert_eq!(reassembler.in_flight_count(), MAX_IN_FLIGHT_OSC52);
+
+    let overflow = Stream2Message::Osc52Chunk {
+        transfer_id: 3,
+        offset: 0,
+        total_len: MAX_OSC52_WIRE_BYTES,
+        data: vec![b'A'],
+    };
+    assert_eq!(
+        reassembler.feed_at(overflow, t0),
+        Err(ClipboardError::TooManyInFlight {
+            max: MAX_IN_FLIGHT_OSC52
+        })
+    );
+
+    // After TTL expires, stalled transfers are pruned and new transfers succeed.
+    let later = t0 + Duration::from_secs(6);
+    let fresh = Stream2Message::Osc52Chunk {
+        transfer_id: 4,
+        offset: 0,
+        total_len: 4,
+        data: encode_base64(b"ok!"),
+    };
+    assert_eq!(
+        reassembler.feed_at(fresh, later),
+        Ok(Some("ok!".to_string()))
+    );
+    assert_eq!(reassembler.in_flight_count(), 0);
+}
+
+#[test]
 fn utf16_cf_unicodetext_conversion() {
     let units = text_to_cf_unicodetext("テスト\nOK").expect("utf16");
     assert_eq!(units.last().copied(), Some(0));

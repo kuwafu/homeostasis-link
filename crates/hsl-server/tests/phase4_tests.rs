@@ -32,6 +32,7 @@ mod unix_phase4_tests {
             runtimes: Mutex::new(HashMap::new()),
             rate_limiter: Mutex::new(AuthRateLimiter::default()),
             unauth_tcp: UnauthConnLimiter::default(),
+            unauth_quic: UnauthConnLimiter::default(),
             logger: RotatingLogger::new(log_path),
             addr_str: "127.0.0.1:0".to_string(),
             pin_hex,
@@ -69,6 +70,7 @@ mod unix_phase4_tests {
                     program: "/bin/sh".to_string(),
                     args: vec!["-c".to_string(), script],
                 },
+                None,
             )
             .await
         });
@@ -96,6 +98,9 @@ mod unix_phase4_tests {
                 } => (session_id, key_generation, conn_seq, reconnect_key),
                 other => panic!("expected AuthAccepted, got {other:?}"),
             };
+
+        // Hold a handle before SessionExited triggers automatic session/runtime cleanup.
+        let rt = state.runtimes.lock().unwrap().get(&sid).cloned().unwrap();
 
         let mut s1_bytes = Vec::new();
         let mut s2_bytes = Vec::new();
@@ -137,9 +142,9 @@ mod unix_phase4_tests {
 
         let _ = srv.await;
 
-        // Also confirm ring buffer has zero OSC 52 bytes if reconnected.
-        let rt = state.runtimes.lock().unwrap().get(&sid).cloned().unwrap();
+        // Also confirm ring buffer has zero OSC 52 bytes and runtime was reaped after exit.
         assert_eq!(rt.head_seq(), b"BEFOREAFTER".len() as u64);
+        assert!(state.runtimes.lock().unwrap().get(&sid).is_none());
         let _ = (key_gen, conn_seq, reconnect_key, sign_challenge);
     }
 
@@ -195,6 +200,7 @@ mod unix_phase4_tests {
                     program: "/bin/sh".to_string(),
                     args: vec!["-c".to_string(), "sleep 2; exit 0".to_string()],
                 },
+                None,
             )
             .await
         });

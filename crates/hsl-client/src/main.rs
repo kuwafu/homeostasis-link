@@ -177,7 +177,14 @@ async fn main() {
             };
             let parts: Vec<&str> = first.split_whitespace().collect();
             if parts.len() != 4 || parts[0] != "OK" {
-                eprintln!("hsl: bootstrap failed: {first}");
+                if parts.first() == Some(&"ERR") {
+                    eprintln!("hsl: bootstrap failed: {first}");
+                } else {
+                    eprintln!(
+                        "hsl: bootstrap failed: malformed response (fields={})",
+                        parts.len()
+                    );
+                }
                 std::process::exit(1);
             }
             let addr = match parts[1].parse::<SocketAddr>() {

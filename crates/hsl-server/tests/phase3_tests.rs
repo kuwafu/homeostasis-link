@@ -112,6 +112,7 @@ mod unix_phase3_tests {
             runtimes: Mutex::new(HashMap::new()),
             rate_limiter: Mutex::new(AuthRateLimiter::default()),
             unauth_tcp: UnauthConnLimiter::default(),
+            unauth_quic: UnauthConnLimiter::default(),
             logger: RotatingLogger::new(log_path),
             addr_str: "127.0.0.1:0".to_string(),
             pin_hex,
@@ -138,6 +139,7 @@ mod unix_phase3_tests {
                 program: "/bin/sh".to_string(),
                 args: vec!["-c".to_string(), "exit 0".to_string()],
             },
+            None,
         )
         .await;
         assert!(matches!(res, Err(ServerError::AuthTimeout)));
@@ -172,6 +174,7 @@ mod unix_phase3_tests {
                         "stty -echo; read a; echo ONCE:$a; sleep 1".to_string(),
                     ],
                 },
+                None,
             )
             .await
         });
@@ -266,6 +269,7 @@ mod unix_phase3_tests {
                     program: "/bin/sh".to_string(),
                     args: vec!["-c".to_string(), "exit 0".to_string()],
                 },
+                None,
             )
             .await
         });

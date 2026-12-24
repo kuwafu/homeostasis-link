@@ -2,7 +2,7 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,7 +10,7 @@ use std::process::Command;
 use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, FdFlag, Flock, FlockArg, fcntl};
 use nix::libc;
-use nix::unistd::{chdir, setsid};
+use nix::unistd::{chdir, geteuid, setsid};
 
 use crate::error::ServerError;
 
@@ -46,9 +46,37 @@ impl StatePaths {
         }
     }
 
-    /// Ensure the state directory exists with mode `0o700`.
+    /// Ensure the state directory exists, is not a symlink, is owned by the current EUID,
+    /// and has mode `0o700`.
     pub fn ensure_dir(&self) -> Result<(), ServerError> {
-        fs::create_dir_all(&self.dir)?;
+        match fs::symlink_metadata(&self.dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(ServerError::InvalidState(
+                        "state directory must not be a symlink",
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(ServerError::InvalidState(
+                        "state path exists and is not a directory",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(&self.dir)?;
+            }
+            Err(err) => return Err(ServerError::Io(err)),
+        }
+
+        let meta = fs::symlink_metadata(&self.dir)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(ServerError::InvalidState("invalid state directory"));
+        }
+        if meta.uid() != geteuid().as_raw() {
+            return Err(ServerError::InvalidState(
+                "state directory is not owned by current user",
+            ));
+        }
         fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
         Ok(())
     }
@@ -66,9 +94,12 @@ impl DaemonLock {
     pub fn acquire(paths: &StatePaths) -> Result<Self, ServerError> {
         paths.ensure_dir()?;
         let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true).truncate(false);
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW);
         let file = opts.open(&paths.lock_path)?;
         set_cloexec(file.as_raw_fd())?;
 
@@ -80,11 +111,18 @@ impl DaemonLock {
     }
 }
 
-/// Under an acquired [`DaemonLock`], inspect `daemon.sock` and unlink it only when
-/// `connect()` returns `ECONNREFUSED` (stale socket from a dead daemon).
+/// Under an acquired [`DaemonLock`], inspect `daemon.sock` using `symlink_metadata`,
+/// refuse symlinks, and unlink only when `connect()` returns `ECONNREFUSED`.
 pub fn cleanup_stale_sock(paths: &StatePaths, _lock: &DaemonLock) -> Result<bool, ServerError> {
-    if !paths.sock_path.exists() {
-        return Ok(false);
+    let meta = match fs::symlink_metadata(&paths.sock_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(ServerError::Io(err)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(ServerError::InvalidState(
+            "daemon.sock must not be a symlink",
+        ));
     }
     match UnixStream::connect(&paths.sock_path) {
         Ok(_stream) => Err(ServerError::AlreadyRunning),
@@ -136,7 +174,12 @@ pub fn redirect_stdio_to_devnull() -> Result<(), ServerError> {
             }
         }
     }
-    drop(devnull);
+    // Never close fd 0/1/2 if the caller launched with stdio closed and /dev/null got <= 2.
+    if null_fd > 2 {
+        drop(devnull);
+    } else {
+        std::mem::forget(devnull);
+    }
     Ok(())
 }
 
@@ -203,11 +246,11 @@ impl RotatingLogger {
         {
             rotate_log(&self.path)?;
         }
-        use std::os::unix::fs::OpenOptionsExt;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&self.path)?;
         let _ = set_cloexec(file.as_raw_fd());
         writeln!(file, "{line}")?;

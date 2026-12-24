@@ -41,6 +41,8 @@ pub fn build_quinn_server_config(
     transport.mtu_discovery_config(None);
     transport.keep_alive_interval(Some(Duration::from_secs(2)));
     transport.max_idle_timeout(Some(Duration::from_secs(15).try_into()?));
+    transport.max_concurrent_bidi_streams(4u32.into());
+    transport.max_concurrent_uni_streams(4u32.into());
     server_config.transport_config(Arc::new(transport));
 
     Ok(server_config)
@@ -333,6 +335,16 @@ pub async fn handle_authenticated_connection(
         }
     };
 
+    // Never trust client-claimed `force`: reject escalation if token was not issued with force.
+    if client_force && !token_force {
+        let reject = Stream1Message::AuthRejected {
+            reason: DisconnectReason::AuthRejected,
+        };
+        let _ = write_frame_async(&mut send, StreamId::Primary, &reject.encode()?).await;
+        let _ = send.finish();
+        return Err(ServerError::AuthRejected(DisconnectReason::AuthRejected));
+    }
+
     let new_key = state
         .auth
         .lock()
@@ -349,7 +361,7 @@ pub async fn handle_authenticated_connection(
                 .create_session(new_key)
                 .map_err(|err| (err, DisconnectReason::SessionConflict)),
             Some(sid) => sessions
-                .attach_with_token(sid, token_force || client_force, new_key)
+                .attach_with_token(sid, token_force, new_key)
                 .map_err(|reason| (ServerError::AuthRejected(reason), reason)),
         }
     };

@@ -11,6 +11,7 @@ use nix::libc;
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::Notify;
 use tokio_rustls::TlsAcceptor;
+use zeroize::Zeroizing;
 
 use crate::auth::AuthStore;
 use crate::cert::{format_pin_hex, generate_ephemeral_cert};
@@ -19,7 +20,7 @@ use crate::ipc::{
     BOOTSTRAP_READY_MAGIC, IpcRequest, IpcResponse, bind_unix_socket, format_listen_addr,
     read_ipc_msg, send_ipc_request, write_ipc_msg,
 };
-use crate::limits::{AuthRateLimiter, UnauthConnLimiter};
+use crate::limits::{AuthRateLimiter, DEFAULT_MAX_UNAUTH_QUIC, UnauthConnLimiter};
 use crate::pty::PtyLaunch;
 use crate::quic::build_quinn_server_config;
 use crate::relay::{LiveSessionRuntime, handle_stream_session};
@@ -30,6 +31,9 @@ use crate::state::{
 };
 use crate::tcp::{AUTH_WAIT_TIMEOUT, TLS_HANDSHAKE_TIMEOUT, configure_tcp_socket};
 
+/// Read/write timeout applied to local `daemon.sock` IPC connections.
+pub const IPC_IO_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Shared daemon state protected by lightweight synchronous mutexes.
 pub struct DaemonState {
     pub auth: Mutex<AuthStore>,
@@ -37,6 +41,7 @@ pub struct DaemonState {
     pub runtimes: Mutex<HashMap<u64, Arc<LiveSessionRuntime>>>,
     pub rate_limiter: Mutex<AuthRateLimiter>,
     pub unauth_tcp: UnauthConnLimiter,
+    pub unauth_quic: UnauthConnLimiter,
     pub logger: RotatingLogger,
     pub addr_str: String,
     pub pin_hex: String,
@@ -108,6 +113,7 @@ pub async fn run_daemon(
         runtimes: Mutex::new(HashMap::new()),
         rate_limiter: Mutex::new(AuthRateLimiter::default()),
         unauth_tcp: UnauthConnLimiter::default(),
+        unauth_quic: UnauthConnLimiter::new(DEFAULT_MAX_UNAUTH_QUIC),
         logger,
         addr_str,
         pin_hex,
@@ -129,8 +135,11 @@ pub async fn run_daemon(
         while let Some(incoming) = endpoint.accept().await {
             let st = Arc::clone(&quic_state);
             tokio::spawn(async move {
-                match incoming.await {
-                    Ok(conn) => {
+                let Some(unauth_guard) = st.unauth_quic.try_acquire() else {
+                    return;
+                };
+                match tokio::time::timeout(AUTH_WAIT_TIMEOUT, incoming).await {
+                    Ok(Ok(conn)) => {
                         let peer_ip = conn.remote_address().ip();
                         let allowed = st
                             .rate_limiter
@@ -141,23 +150,37 @@ pub async fn run_daemon(
                             conn.close(1u32.into(), b"rate_limited");
                             return;
                         }
-                        if let Ok((send, recv)) = conn.accept_bi().await
-                            && let Err(err) = handle_stream_session(
-                                recv,
-                                send,
-                                st,
-                                peer_ip,
-                                AUTH_WAIT_TIMEOUT,
-                                PtyLaunch::LoginShell,
-                            )
-                            .await
-                        {
-                            eprintln!("hsl-server: QUIC session ended: {err}");
+                        let accept_res =
+                            tokio::time::timeout(AUTH_WAIT_TIMEOUT, conn.accept_bi()).await;
+                        match accept_res {
+                            Ok(Ok((send, recv))) => {
+                                if let Err(err) = handle_stream_session(
+                                    recv,
+                                    send,
+                                    st,
+                                    peer_ip,
+                                    AUTH_WAIT_TIMEOUT,
+                                    PtyLaunch::LoginShell,
+                                    Some(unauth_guard),
+                                )
+                                .await
+                                {
+                                    eprintln!("hsl-server: QUIC session ended: {err}");
+                                }
+                            }
+                            _ => {
+                                st.rate_limiter
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .record_failure(peer_ip, Instant::now());
+                                conn.close(1u32.into(), b"auth_timeout");
+                            }
                         }
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         eprintln!("hsl-server: incoming QUIC error: {err}");
                     }
+                    Err(_) => {}
                 }
             });
         }
@@ -196,9 +219,8 @@ pub async fn run_daemon(
                         return;
                     }
                 };
-                // Drop unauth_guard only once authentication finishes or connection closes.
+                // `unauth_guard` is passed in and dropped immediately once authentication completes.
                 let (reader, writer) = tokio::io::split(tls_stream);
-                let _guard = unauth_guard;
                 if let Err(err) = handle_stream_session(
                     reader,
                     writer,
@@ -206,6 +228,7 @@ pub async fn run_daemon(
                     peer_ip,
                     AUTH_WAIT_TIMEOUT,
                     PtyLaunch::LoginShell,
+                    Some(unauth_guard),
                 )
                 .await
                 {
@@ -224,12 +247,31 @@ pub async fn run_daemon(
     Ok(())
 }
 
+/// Verify that a connected Unix domain socket peer shares the server's effective UID.
+pub fn verify_peer_euid(stream: &std::os::unix::net::UnixStream) -> Result<(), ServerError> {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::sys::socket::{getsockopt, sockopt};
+        let cred = getsockopt(stream, sockopt::PeerCredentials)?;
+        let euid = nix::unistd::geteuid().as_raw();
+        if cred.uid() != euid {
+            return Err(ServerError::Ipc("peer UID does not match daemon EUID"));
+        }
+    }
+    let _ = stream;
+    Ok(())
+}
+
 async fn handle_ipc_connection(
     stream: tokio::net::UnixStream,
     state: Arc<DaemonState>,
 ) -> Result<(), ServerError> {
     let std_stream = stream.into_std()?;
     std_stream.set_nonblocking(false)?;
+    std_stream.set_read_timeout(Some(IPC_IO_TIMEOUT))?;
+    std_stream.set_write_timeout(Some(IPC_IO_TIMEOUT))?;
+    verify_peer_euid(&std_stream)?;
+
     tokio::task::spawn_blocking(move || {
         let mut s = std_stream;
         let payload = read_ipc_msg(&mut s)?;
@@ -451,11 +493,11 @@ fn emit_token_response<W: Write>(
             token,
             ..
         } => {
-            let mut token_hex = String::with_capacity(token.expose().len() * 2);
+            let mut token_hex = Zeroizing::new(String::with_capacity(token.expose().len() * 2));
             for b in token.expose() {
                 token_hex.push_str(&format!("{b:02x}"));
             }
-            writeln!(out, "OK {addr} {pin_hex} {token_hex}")?;
+            writeln!(out, "OK {addr} {pin_hex} {}", token_hex.as_str())?;
         }
         IpcResponse::Error { message } => writeln!(out, "ERR {message}")?,
         _ => return Err(ServerError::Ipc("unexpected IPC response")),

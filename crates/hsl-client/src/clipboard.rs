@@ -1,9 +1,16 @@
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use hsl_proto::{
     MAX_OSC52_BYTES, MAX_OSC52_WIRE_BYTES, Osc52AbortReason, Stream2Message, decode_base64_strict,
     utf8_to_utf16_nul,
 };
+
+/// Maximum concurrent in-flight OSC 52 transfers tracked by the client.
+pub const MAX_IN_FLIGHT_OSC52: usize = 2;
+
+/// Expiration time for stalled/incomplete in-flight OSC 52 transfers.
+pub const IN_FLIGHT_OSC52_TTL: Duration = Duration::from_secs(30);
 
 /// Error produced when reassembling, decoding, or writing an OSC 52 clipboard transfer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,6 +18,9 @@ pub enum ClipboardError {
     SizeLimitExceeded {
         total_len: u32,
         max: u32,
+    },
+    TooManyInFlight {
+        max: usize,
     },
     Aborted {
         transfer_id: u64,
@@ -34,6 +44,12 @@ impl std::fmt::Display for ClipboardError {
         match self {
             Self::SizeLimitExceeded { total_len, max } => {
                 write!(f, "OSC 52 payload {total_len} bytes exceeds limit {max}")
+            }
+            Self::TooManyInFlight { max } => {
+                write!(
+                    f,
+                    "too many concurrent in-flight OSC 52 transfers (limit {max})"
+                )
             }
             Self::Aborted {
                 transfer_id,
@@ -60,25 +76,55 @@ impl std::fmt::Display for ClipboardError {
 struct InFlight {
     total_len: u32,
     buf: Vec<u8>,
+    last_activity: Instant,
 }
 
 /// Reassembles unidirectional Stream 2 `Osc52Chunk` messages and decodes strict RFC 4648 Base64.
 ///
 /// Errors are always surfaced (never silently dropped) so callers emit a stderr warning.
-#[derive(Default)]
 pub struct Osc52Reassembler {
     in_flight: HashMap<u64, InFlight>,
+    max_in_flight: usize,
+    ttl: Duration,
+}
+
+impl Default for Osc52Reassembler {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Osc52Reassembler {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_limits(MAX_IN_FLIGHT_OSC52, IN_FLIGHT_OSC52_TTL)
     }
 
-    /// Feed one Stream 2 message.
+    pub fn with_limits(max_in_flight: usize, ttl: Duration) -> Self {
+        Self {
+            in_flight: HashMap::new(),
+            max_in_flight,
+            ttl,
+        }
+    }
+
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    /// Feed one Stream 2 message using the current monotonic clock.
+    pub fn feed(&mut self, msg: Stream2Message) -> Result<Option<String>, ClipboardError> {
+        self.feed_at(msg, Instant::now())
+    }
+
+    /// Feed one Stream 2 message with an explicit monotonic timestamp (for TTL tests).
     ///
     /// Returns `Ok(Some(text))` when a full OSC 52 payload is decoded cleanly to UTF-8 text.
-    pub fn feed(&mut self, msg: Stream2Message) -> Result<Option<String>, ClipboardError> {
+    pub fn feed_at(
+        &mut self,
+        msg: Stream2Message,
+        now: Instant,
+    ) -> Result<Option<String>, ClipboardError> {
+        self.prune_expired(now);
         match msg {
             Stream2Message::Osc52Abort {
                 transfer_id,
@@ -104,13 +150,24 @@ impl Osc52Reassembler {
                     });
                 }
 
-                let entry = self
-                    .in_flight
-                    .entry(transfer_id)
-                    .or_insert_with(|| InFlight {
-                        total_len,
-                        buf: Vec::with_capacity(total_len as usize),
-                    });
+                if !self.in_flight.contains_key(&transfer_id) {
+                    if self.in_flight.len() >= self.max_in_flight {
+                        return Err(ClipboardError::TooManyInFlight {
+                            max: self.max_in_flight,
+                        });
+                    }
+                    // Grow incrementally as chunks arrive; NEVER pre-allocate `total_len`.
+                    self.in_flight.insert(
+                        transfer_id,
+                        InFlight {
+                            total_len,
+                            buf: Vec::with_capacity(data.len()),
+                            last_activity: now,
+                        },
+                    );
+                }
+
+                let entry = self.in_flight.get_mut(&transfer_id).expect("entry exists");
                 if entry.total_len != total_len || offset as usize != entry.buf.len() {
                     let expected = entry.buf.len();
                     self.in_flight.remove(&transfer_id);
@@ -120,6 +177,7 @@ impl Osc52Reassembler {
                     });
                 }
 
+                entry.last_activity = now;
                 entry.buf.extend_from_slice(&data);
                 if entry.buf.len() < entry.total_len as usize {
                     return Ok(None);
@@ -138,6 +196,12 @@ impl Osc52Reassembler {
                 Ok(Some(text))
             }
         }
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        let ttl = self.ttl;
+        self.in_flight
+            .retain(|_, entry| now.saturating_duration_since(entry.last_activity) < ttl);
     }
 }
 

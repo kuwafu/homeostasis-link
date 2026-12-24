@@ -244,9 +244,11 @@ pub fn bind_unix_socket(sock_path: &Path) -> Result<UnixListener, ServerError> {
     Ok(listener)
 }
 
-/// Send one IPC request to `daemon.sock` and decode the response.
+/// Send one IPC request to `daemon.sock` with bounded I/O timeouts and decode the response.
 pub fn send_ipc_request(sock_path: &Path, req: &IpcRequest) -> Result<IpcResponse, ServerError> {
     let mut stream = UnixStream::connect(sock_path)?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(3)))?;
     write_ipc_msg(&mut stream, &req.encode())?;
     let payload = read_ipc_msg(&mut stream)?;
     IpcResponse::decode(&payload)
