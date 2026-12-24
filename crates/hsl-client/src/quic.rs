@@ -1,0 +1,237 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use hsl_proto::{
+    CertPin, FRAME_HEADER_LEN, Frame, MAX_FRAME_PAYLOAD_LEN, Stream1Message, StreamId, VersionAck,
+    VersionHello, build_pinned_client_config, encode_frame,
+};
+use quinn::crypto::rustls::QuicClientConfig;
+use quinn::{ClientConfig as QuinnClientConfig, RecvStream, SendStream, TransportConfig};
+use tokio::sync::mpsc;
+
+use crate::batch::OutputBatcher;
+use crate::error::ClientError;
+use crate::terminal::{RESIZE_POLL_INTERVAL, TerminalSize};
+
+/// Parse a 64-character hexadecimal SHA-256 certificate pin (case-insensitive).
+pub fn parse_pin_hex(hex: &str) -> Result<CertPin, ClientError> {
+    let trimmed = hex.trim();
+    if trimmed.len() != 64 {
+        return Err(ClientError::InvalidPin(
+            "expected 64-character SHA-256 hex string",
+        ));
+    }
+    let mut bytes = [0u8; 32];
+    for (i, slot) in bytes.iter_mut().enumerate() {
+        let hi = hex_nibble(trimmed.as_bytes()[i * 2])
+            .ok_or(ClientError::InvalidPin("invalid hex character"))?;
+        let lo = hex_nibble(trimmed.as_bytes()[i * 2 + 1])
+            .ok_or(ClientError::InvalidPin("invalid hex character"))?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(CertPin::new(bytes))
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Build a `quinn::ClientConfig` enforcing TLS 1.3 SHA-256 pinning, fixed ALPN,
+/// `max_early_data_size = 0`, `initial_mtu = 1200`, and disabled PMTUD.
+pub fn build_quinn_client_config(pin: CertPin) -> Result<QuinnClientConfig, ClientError> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls_cfg = build_pinned_client_config(pin, provider)?;
+    let quic_tls = QuicClientConfig::try_from(tls_cfg)?;
+    let mut client_cfg = QuinnClientConfig::new(Arc::new(quic_tls));
+
+    let mut transport = TransportConfig::default();
+    transport.initial_mtu(1200);
+    transport.mtu_discovery_config(None);
+    transport.keep_alive_interval(Some(Duration::from_secs(2)));
+    transport.max_idle_timeout(Some(Duration::from_secs(15).try_into()?));
+    client_cfg.transport_config(Arc::new(transport));
+
+    Ok(client_cfg)
+}
+
+async fn write_frame_async(
+    send: &mut SendStream,
+    stream: StreamId,
+    payload: &[u8],
+) -> Result<(), ClientError> {
+    let encoded = encode_frame(stream, payload)?;
+    send.write_all(&encoded).await?;
+    Ok(())
+}
+
+async fn read_frame_async(recv: &mut RecvStream) -> Result<Option<Frame>, ClientError> {
+    let mut header = [0u8; FRAME_HEADER_LEN];
+    match recv.read_exact(&mut header).await {
+        Ok(()) => {}
+        Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
+        Err(e) => return Err(ClientError::ReadExact(e)),
+    }
+    let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    if len > MAX_FRAME_PAYLOAD_LEN {
+        return Err(ClientError::Proto(hsl_proto::ProtoError::FrameTooLarge {
+            len,
+            max: MAX_FRAME_PAYLOAD_LEN,
+        }));
+    }
+    let stream = StreamId::from_u8(header[4])?;
+    let mut payload = vec![0u8; len];
+    recv.read_exact(&mut payload).await?;
+    Ok(Some(Frame { stream, payload }))
+}
+
+/// Open a QUIC connection, negotiate protocol version, and relay terminal I/O until exit.
+///
+/// Returns the remote process exit code carried by `Stream1Message::SessionExited`.
+pub async fn run_quic_session<FWrite, FSize>(
+    addr: SocketAddr,
+    pin: CertPin,
+    mut input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut write_out: FWrite,
+    mut get_size: FSize,
+) -> Result<i32, ClientError>
+where
+    FWrite: FnMut(&[u8]) -> std::io::Result<()>,
+    FSize: FnMut() -> Option<TerminalSize>,
+{
+    let bind_addr: SocketAddr = if addr.is_ipv6() {
+        "[::]:0".parse().expect("valid ipv6 unspecified")
+    } else {
+        "0.0.0.0:0".parse().expect("valid ipv4 unspecified")
+    };
+    let mut endpoint = quinn::Endpoint::client(bind_addr)?;
+    endpoint.set_default_client_config(build_quinn_client_config(pin)?);
+
+    // Dummy SNI is permitted because identity is verified by SHA-256 cert pin + TLS 1.3 signature.
+    let conn = endpoint.connect(addr, "hsl.local")?.await?;
+    let (mut send, mut recv) = conn.open_bi().await?;
+
+    // 1. Protocol version negotiation.
+    let hello = VersionHello::current();
+    send.write_all(&hello.encode()).await?;
+    let mut ack_buf = [0u8; VersionAck::WIRE_LEN];
+    recv.read_exact(&mut ack_buf).await?;
+    let ack = VersionAck::decode(&ack_buf)?;
+    if !ack.accepted {
+        return Err(ClientError::ProtocolRejected {
+            server_version: ack.server_version,
+        });
+    }
+
+    // 2. Send initial terminal size.
+    let mut ctrl_seq: u64 = 0;
+    let mut last_size = get_size();
+    if let Some(size) = last_size {
+        ctrl_seq += 1;
+        let msg = Stream1Message::Resize {
+            ctrl_seq,
+            cols: size.cols,
+            rows: size.rows,
+        };
+        write_frame_async(&mut send, StreamId::Primary, &msg.encode()?).await?;
+    }
+
+    // 3. Relay loop: Leading-edge 16 ms UTF-8 batching, input forwarding, srWindow polling.
+    let mut input_seq: u64 = 0;
+    let mut batcher = OutputBatcher::new();
+    let mut resize_tick = tokio::time::interval(RESIZE_POLL_INTERVAL);
+    resize_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut exit_code: i32 = 0;
+
+    loop {
+        let flush_sleep = async {
+            match batcher.next_deadline() {
+                Some(deadline) => {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        tokio::select! {
+            frame_res = read_frame_async(&mut recv) => {
+                match frame_res? {
+                    Some(frame) if frame.stream == StreamId::Primary => {
+                        match Stream1Message::decode(&frame.payload)? {
+                            Stream1Message::PtyOutput { data, .. } => {
+                                if let Some(chunk) = batcher.push(&data, Instant::now()) {
+                                    write_out(&chunk)?;
+                                }
+                            }
+                            Stream1Message::SessionExited { exit_code: code, .. } => {
+                                exit_code = code;
+                                if let Some(rest) = batcher.flush_all(Instant::now()) {
+                                    write_out(&rest)?;
+                                }
+                                let _ = send.finish();
+                                conn.close(0u32.into(), b"exit");
+                                break;
+                            }
+                            Stream1Message::Disconnect { .. } => {
+                                if let Some(rest) = batcher.flush_all(Instant::now()) {
+                                    write_out(&rest)?;
+                                }
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        if let Some(rest) = batcher.flush_all(Instant::now()) {
+                            write_out(&rest)?;
+                        }
+                        break;
+                    }
+                }
+            }
+            () = flush_sleep => {
+                if let Some(chunk) = batcher.flush_if_due(Instant::now()) {
+                    write_out(&chunk)?;
+                }
+            }
+            maybe_input = input_rx.recv() => {
+                match maybe_input {
+                    Some(data) if !data.is_empty() => {
+                        input_seq += 1;
+                        let msg = Stream1Message::Input { input_seq, data };
+                        write_frame_async(&mut send, StreamId::Primary, &msg.encode()?).await?;
+                    }
+                    Some(_) => {}
+                    None => {
+                        let _ = send.finish();
+                        break;
+                    }
+                }
+            }
+            _ = resize_tick.tick() => {
+                let current = get_size();
+                if current.is_some() && current != last_size {
+                    last_size = current;
+                    if let Some(size) = current {
+                        ctrl_seq += 1;
+                        let msg = Stream1Message::Resize {
+                            ctrl_seq,
+                            cols: size.cols,
+                            rows: size.rows,
+                        };
+                        write_frame_async(&mut send, StreamId::Primary, &msg.encode()?).await?;
+                    }
+                }
+            }
+        }
+    }
+
+    endpoint.wait_idle().await;
+    Ok(exit_code)
+}
