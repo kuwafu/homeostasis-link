@@ -81,3 +81,62 @@ fn utf8_to_utf16_nul_rejects_embedded_nul() {
     let res = utf8_to_utf16_nul(b"hello\0world");
     assert!(matches!(res, Err(ProtoError::EmbeddedNul)));
 }
+
+#[test]
+fn utf8_japanese_continuation_bytes_never_trigger_c1_in_ground_or_payload() {
+    let now = Instant::now();
+    // ぐ = E3 81 90, ぜ = E3 81 9C, そ = E3 81 9D, 〜 = E3 80 9C
+    let sample = "ぐぜそ〜".repeat(250);
+    let bytes = sample.as_bytes();
+    assert!(bytes.contains(&0x90));
+    assert!(bytes.contains(&0x9c));
+    assert!(bytes.contains(&0x9d));
+
+    // Ground state: stream 1 byte at a time AND verify zero buffering/delay and exact output.
+    let mut demux = Osc52Demux::new();
+    let mut out_bytes = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        let out = demux.feed(&[b], now);
+        assert!(
+            !demux.in_sequence(),
+            "UTF-8 byte {b:#04x} MUST NOT enter escape sequence state"
+        );
+        assert!(out.events.is_empty());
+        assert_eq!(out.passthrough, vec![b]);
+        out_bytes.extend_from_slice(&out.passthrough);
+    }
+    assert_eq!(out_bytes, bytes);
+
+    // Tricky sequence: `そ` (E3 81 9D) immediately followed by `52;c;?\x07` must pass through intact.
+    let mut demux2 = Osc52Demux::new();
+    let tricky = "そ52;c;?\x07".as_bytes();
+    let out_tricky = demux2.feed(tricky, now);
+    assert_eq!(out_tricky.passthrough, tricky);
+    assert!(out_tricky.events.is_empty());
+
+    // Inside OSC 52 and tmux DCS payloads: Japanese containing 0x9C (`ぜ`, `〜`) must NOT trigger ST.
+    let jp = "ぐぜそ〜".as_bytes();
+    let mut raw_osc = Vec::from(b"\x1b]52;c;");
+    raw_osc.extend_from_slice(jp);
+    raw_osc.extend_from_slice(b"\x07AFTER");
+    let out_osc = demux2.feed(&raw_osc, now);
+    assert_eq!(out_osc.passthrough, b"AFTER");
+    assert_eq!(
+        out_osc.events,
+        vec![Osc52Event::Write {
+            payload: jp.to_vec()
+        }]
+    );
+
+    let mut tmux_dcs = Vec::from(b"\x1bPtmux;\x1b\x1b]52;c;");
+    tmux_dcs.extend_from_slice(jp);
+    tmux_dcs.extend_from_slice(b"\x1b\x1b\\\x1b\\TAIL");
+    let out_tmux = demux2.feed(&tmux_dcs, now);
+    assert_eq!(out_tmux.passthrough, b"TAIL");
+    assert_eq!(
+        out_tmux.events,
+        vec![Osc52Event::Write {
+            payload: jp.to_vec()
+        }]
+    );
+}

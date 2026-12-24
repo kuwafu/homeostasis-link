@@ -90,6 +90,15 @@ fn is_seq_lead(b: u8) -> bool {
     matches!(b, 0x1b | 0x9d | 0x90)
 }
 
+fn utf8_cont_len(lead: u8) -> u8 {
+    match lead {
+        0xc2..=0xdf => 1,
+        0xe0..=0xef => 2,
+        0xf0..=0xf4 => 3,
+        _ => 0,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Ground,
@@ -139,6 +148,9 @@ pub struct Osc52Demux {
     max_encoded_bytes: usize,
     seq_started_at: Option<Instant>,
     overflow_reported: bool,
+    /// Remaining expected UTF-8 continuation bytes (`0x80..=0xBF`) so multi-byte text
+    /// containing `0x90`/`0x9C`/`0x9D` (e.g. `ぐ`/`ぜ`/`そ`/`〜`) is never misread as C1.
+    utf8_rem: u8,
 }
 
 impl Osc52Demux {
@@ -155,6 +167,7 @@ impl Osc52Demux {
             max_encoded_bytes,
             seq_started_at: None,
             overflow_reported: false,
+            utf8_rem: 0,
         }
     }
 
@@ -181,15 +194,29 @@ impl Osc52Demux {
     pub fn feed(&mut self, input: &[u8], now: Instant) -> DemuxOutput {
         let mut out = DemuxOutput::default();
         for &b in input {
-            self.step(b, now, &mut out);
+            let is_utf8_cont = self.consume_utf8_cont(b);
+            self.step(b, is_utf8_cont, now, &mut out);
         }
         out
     }
 
-    fn step(&mut self, b: u8, now: Instant, out: &mut DemuxOutput) {
+    fn consume_utf8_cont(&mut self, b: u8) -> bool {
+        if self.utf8_rem > 0 {
+            if (0x80..=0xbf).contains(&b) {
+                self.utf8_rem -= 1;
+                return true;
+            }
+            // Interrupted/invalid UTF-8 sequence: clear counter and parse `b` normally.
+            self.utf8_rem = 0;
+        }
+        self.utf8_rem = utf8_cont_len(b);
+        false
+    }
+
+    fn step(&mut self, b: u8, is_utf8_cont: bool, now: Instant, out: &mut DemuxOutput) {
         match self.state {
             State::Ground => {
-                if is_seq_lead(b) {
+                if !is_utf8_cont && is_seq_lead(b) {
                     self.raw_buf.clear();
                     self.raw_buf.push(b);
                     self.state = State::Prefix;
@@ -213,7 +240,7 @@ impl Osc52Demux {
                 } else {
                     // Not OSC 52 (e.g. non-OSC-52 DCS, CSI, plain OSC 0/2): flush raw bytes as-is.
                     let mut replay = std::mem::take(&mut self.raw_buf);
-                    if is_seq_lead(b) {
+                    if !is_utf8_cont && is_seq_lead(b) {
                         // Last byte starts a potential new escape sequence; emit everything before it.
                         replay.pop();
                         out.passthrough.extend_from_slice(&replay);
@@ -239,7 +266,7 @@ impl Osc52Demux {
                         self.payload.clear();
                         self.state = State::WaitOuterEnd;
                     }
-                } else if b == 0x9c {
+                } else if !is_utf8_cont && b == 0x9c {
                     out.events.push(Osc52Event::TruncatedWarning);
                     self.reset_to_ground();
                 } else if self.selection_len >= MAX_SELECTION_BYTES {
@@ -255,7 +282,7 @@ impl Osc52Demux {
             } => {
                 if b == 0x07 {
                     self.finish_payload(dcs == DcsKind::Screen, out);
-                } else if b == 0x9c {
+                } else if !is_utf8_cont && b == 0x9c {
                     // C1 8-bit ST terminates the sequence immediately.
                     self.finish_payload(false, out);
                 } else if b == 0x1b {
@@ -276,7 +303,7 @@ impl Osc52Demux {
                     // Unterminated sequence interrupted by unexpected ESC sequence.
                     out.events.push(Osc52Event::TruncatedWarning);
                     self.reset_to_ground();
-                    if is_seq_lead(b) {
+                    if !is_utf8_cont && is_seq_lead(b) {
                         self.raw_buf.push(b);
                         self.state = State::Prefix;
                         self.seq_started_at = Some(now);
@@ -289,7 +316,7 @@ impl Osc52Demux {
             State::Payload { dcs: DcsKind::Tmux } => {
                 if b == 0x07 {
                     self.finish_payload(true, out);
-                } else if b == 0x9c {
+                } else if !is_utf8_cont && b == 0x9c {
                     // C1 ST closes the outer tmux DCS directly.
                     self.finish_payload(false, out);
                 } else if b == 0x1b {
@@ -302,10 +329,8 @@ impl Osc52Demux {
                 if b == 0x1b {
                     // Doubled ESC inside tmux DCS: wait to see if next byte is `\` (inner ST).
                     self.state = State::TmuxPayloadEsc2;
-                } else if b == b'\\' {
+                } else if b == b'\\' || (!is_utf8_cont && b == 0x9c) {
                     // Outer DCS terminated directly without inner ST.
-                    self.finish_payload(false, out);
-                } else if b == 0x9c {
                     self.finish_payload(false, out);
                 } else {
                     // Invalid single ESC inside tmux DCS: swallow until outer DCS ST (`\x1b\\` or `0x9C`)
@@ -322,19 +347,19 @@ impl Osc52Demux {
                 } else {
                     self.push_payload_byte(0x1b, DcsKind::Tmux, out);
                     if self.state == (State::Payload { dcs: DcsKind::Tmux }) {
-                        self.step(b, now, out);
+                        self.step(b, is_utf8_cont, now, out);
                     }
                 }
             }
             State::WaitOuterEnd => {
                 if b == 0x1b {
                     self.state = State::WaitOuterEndEsc;
-                } else if b == 0x9c {
+                } else if !is_utf8_cont && b == 0x9c {
                     self.reset_to_ground();
                 }
             }
             State::WaitOuterEndEsc => {
-                if b == b'\\' || b == 0x9c {
+                if b == b'\\' || (!is_utf8_cont && b == 0x9c) {
                     self.reset_to_ground();
                 } else if b == 0x1b {
                     self.state = State::WaitOuterEndEsc;
@@ -349,14 +374,14 @@ impl Osc52Demux {
                     } else {
                         self.reset_to_ground();
                     }
-                } else if b == 0x9c {
+                } else if !is_utf8_cont && b == 0x9c {
                     self.reset_to_ground();
                 } else if b == 0x1b {
                     self.state = State::DiscardEsc { dcs };
                 }
             }
             State::DiscardEsc { dcs } => {
-                if b == b'\\' || b == 0x9c {
+                if b == b'\\' || (!is_utf8_cont && b == 0x9c) {
                     self.reset_to_ground();
                 } else if b == 0x1b && dcs == DcsKind::Tmux {
                     self.state = State::DiscardTmuxEsc2;
@@ -369,7 +394,7 @@ impl Osc52Demux {
             State::DiscardTmuxEsc2 => {
                 if b == b'\\' {
                     self.state = State::WaitOuterEnd;
-                } else if b == 0x9c {
+                } else if !is_utf8_cont && b == 0x9c {
                     self.reset_to_ground();
                 } else if b == 0x1b {
                     self.state = State::DiscardTmuxEsc2;
@@ -419,6 +444,7 @@ impl Osc52Demux {
         self.selection_len = 0;
         self.seq_started_at = None;
         self.overflow_reported = false;
+        self.utf8_rem = 0;
     }
 }
 

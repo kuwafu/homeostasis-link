@@ -8,6 +8,8 @@ pub struct CatchupQueryFilter {
     active: bool,
     state: State,
     buf: Vec<u8>,
+    /// Remaining expected UTF-8 continuation bytes so `0x9C` inside UTF-8 never acts as ST.
+    utf8_rem: u8,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -35,6 +37,7 @@ impl CatchupQueryFilter {
     pub fn reset(&mut self) {
         self.buf.clear();
         self.state = State::Ground;
+        self.utf8_rem = 0;
     }
 
     /// Enter or exit the `IS_CATCHUP` window. Exiting flushes any incomplete held sequence.
@@ -44,8 +47,26 @@ impl CatchupQueryFilter {
             flushed.append(&mut self.buf);
             self.state = State::Ground;
         }
+        self.utf8_rem = 0;
         self.active = active;
         flushed
+    }
+
+    fn consume_utf8_cont(&mut self, b: u8) -> bool {
+        if self.utf8_rem > 0 {
+            if (0x80..=0xbf).contains(&b) {
+                self.utf8_rem -= 1;
+                return true;
+            }
+            self.utf8_rem = 0;
+        }
+        self.utf8_rem = match b {
+            0xc2..=0xdf => 1,
+            0xe0..=0xef => 2,
+            0xf0..=0xf4 => 3,
+            _ => 0,
+        };
+        false
     }
 
     /// Filter output bytes when `active == true`; pass through unchanged otherwise.
@@ -56,6 +77,7 @@ impl CatchupQueryFilter {
         let mut out = Vec::with_capacity(input.len());
 
         for &b in input {
+            let is_utf8_cont = self.consume_utf8_cont(b);
             match self.state {
                 State::Ground => {
                     if b == 0x1b {
@@ -100,7 +122,7 @@ impl CatchupQueryFilter {
                 }
                 State::Osc => {
                     self.buf.push(b);
-                    if b == 0x07 || b == 0x9c {
+                    if b == 0x07 || (!is_utf8_cont && b == 0x9c) {
                         if !is_osc_color_query(&self.buf) {
                             out.append(&mut self.buf);
                         } else {
@@ -131,7 +153,7 @@ impl CatchupQueryFilter {
                 }
                 State::Dcs => {
                     self.buf.push(b);
-                    if b == 0x9c {
+                    if !is_utf8_cont && b == 0x9c {
                         if !is_dcs_query(&self.buf) {
                             out.append(&mut self.buf);
                         } else {

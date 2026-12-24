@@ -227,3 +227,16 @@ async fn output_gap_resets_client_parsers_without_leaking_stale_prefix() {
     );
     let _ = srv.await;
 }
+
+#[test]
+fn catchup_filter_does_not_split_osc_or_dcs_on_utf8_9c() {
+    let mut filter = CatchupQueryFilter::new();
+    filter.set_active(true);
+    let input = "ぐぜそ〜\x1b]0;ぐぜそ〜\x07\x1bP$qぐぜそ〜\x1b\\OK".as_bytes();
+    let mut out = Vec::new();
+    for &b in input {
+        out.extend_from_slice(&filter.filter(&[b]));
+    }
+    // OSC 0 title passes through intact; DECRQSS DCS $ q ... ST is stripped cleanly without splitting on ぜ/〜 (0x9C).
+    assert_eq!(out, "ぐぜそ〜\x1b]0;ぐぜそ〜\x07OK".as_bytes());
+}
