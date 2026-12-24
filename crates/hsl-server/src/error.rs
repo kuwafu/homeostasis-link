@@ -46,6 +46,12 @@ pub enum ServerError {
     #[error("authentication rejected: {0:?}")]
     AuthRejected(hsl_proto::DisconnectReason),
 
+    #[error("authentication timed out")]
+    AuthTimeout,
+
+    #[error("TLS handshake timed out")]
+    TlsTimeout,
+
     #[error("unexpected end of QUIC stream")]
     StreamClosed,
 

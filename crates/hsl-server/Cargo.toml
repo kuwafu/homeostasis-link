@@ -10,6 +10,7 @@ hsl-proto.workspace = true
 quinn.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
+tokio-rustls.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 subtle.workspace = true

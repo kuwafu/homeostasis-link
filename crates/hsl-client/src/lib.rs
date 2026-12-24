@@ -1,18 +1,33 @@
-//! Phase 2 client library for Homeostasis Link (`hsl-client`).
+//! Phase 3 client library for Homeostasis Link (`hsl-client`).
 
 pub mod batch;
+pub mod catchup;
 pub mod error;
 pub mod escape;
+pub mod fallback;
+pub mod health;
 pub mod quic;
+pub mod roaming;
 pub mod ssh;
 pub mod terminal;
 
 pub use batch::{BATCH_WINDOW, MAX_BATCH_BYTES, OutputBatcher, utf8_complete_prefix_len};
+pub use catchup::CatchupQueryFilter;
 pub use error::ClientError;
 pub use escape::{EscapeFilter, EscapeOutcome};
+pub use fallback::{
+    ConnectedStream, FallbackConfig, QUIC_FALLBACK_TIMEOUT, ReconnectCredentials, TCP_AUTH_TIMEOUT,
+    TCP_TLS_TIMEOUT, TransportKind, connect_serial_fallback, run_resilient_session,
+    should_reconnect,
+};
+pub use health::{
+    DEAD_TIMEOUT, KEEPALIVE_ACTIVE, KEEPALIVE_IDLE, PendingInputBuffer, ReconnectBackoff,
+    SLEEP_JUMP_THRESHOLD, SleepDetector, adaptive_keepalive_interval,
+};
 pub use quic::{parse_pin_hex, run_authenticated_quic_session, run_quic_session};
+pub use roaming::{bind_ephemeral_udp, rebind_quic_endpoint, suppress_udp_connreset};
 pub use ssh::{
     BOOTSTRAP_READY_MAGIC, ResolvedSshHost, check_ssh_config_no_bom, parse_secret_hex,
     parse_ssh_g_output, skip_noise_until_magic, version_mismatch_guidance,
 };
-pub use terminal::{TerminalSize, VT_DISABLE_SEQ};
+pub use terminal::{TerminalSize, VT_DISABLE_SEQ, VT_KITTY_POP_SEQ, build_vt_disable_seq};

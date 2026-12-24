@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
 use std::net::SocketAddr;
 use std::os::unix::net::UnixListener as StdUnixListener;
@@ -7,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use hsl_proto::PROTOCOL_VERSION;
 use nix::libc;
-use tokio::net::UnixListener;
+use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::Notify;
+use tokio_rustls::TlsAcceptor;
 
 use crate::auth::AuthStore;
 use crate::cert::{format_pin_hex, generate_ephemeral_cert};
@@ -17,18 +19,24 @@ use crate::ipc::{
     BOOTSTRAP_READY_MAGIC, IpcRequest, IpcResponse, bind_unix_socket, format_listen_addr,
     read_ipc_msg, send_ipc_request, write_ipc_msg,
 };
+use crate::limits::{AuthRateLimiter, UnauthConnLimiter};
 use crate::pty::PtyLaunch;
-use crate::quic::{build_quinn_server_config, handle_authenticated_connection};
+use crate::quic::build_quinn_server_config;
+use crate::relay::{LiveSessionRuntime, handle_stream_session};
 use crate::session::SessionManager;
 use crate::state::{
     DaemonLock, RotatingLogger, StatePaths, check_linger_warning, cleanup_stale_sock,
     detach_daemon_process,
 };
+use crate::tcp::{AUTH_WAIT_TIMEOUT, TLS_HANDSHAKE_TIMEOUT, configure_tcp_socket};
 
 /// Shared daemon state protected by lightweight synchronous mutexes.
 pub struct DaemonState {
     pub auth: Mutex<AuthStore>,
     pub sessions: Mutex<SessionManager>,
+    pub runtimes: Mutex<HashMap<u64, Arc<LiveSessionRuntime>>>,
+    pub rate_limiter: Mutex<AuthRateLimiter>,
+    pub unauth_tcp: UnauthConnLimiter,
     pub logger: RotatingLogger,
     pub addr_str: String,
     pub pin_hex: String,
@@ -74,6 +82,7 @@ pub async fn run_daemon(
 
     let generated = generate_ephemeral_cert()?;
     let pin_hex = format_pin_hex(&generated.pin);
+    let tcp_tls_config = Arc::new(generated.tls_config.clone());
     let quinn_cfg = build_quinn_server_config(generated.tls_config)?;
     let retries = if retry_bind { 10 } else { 0 };
     let endpoint =
@@ -81,17 +90,24 @@ pub async fn run_daemon(
     let local_addr = endpoint.local_addr()?;
     let addr_str = format_listen_addr(local_addr);
 
+    // Phase 3 fallback listener: plain TLS 1.3 over TCP on the SAME fixed port number.
+    let tcp_listener = TcpListener::bind(local_addr).await?;
+    let tls_acceptor = TlsAcceptor::from(tcp_tls_config);
+
     let std_unix: StdUnixListener = bind_unix_socket(&paths.sock_path)?;
     std_unix.set_nonblocking(true)?;
     let unix_listener = UnixListener::from_std(std_unix)?;
 
     logger.log_line(&format!(
-        "daemon started listen={addr_str} protocol={PROTOCOL_VERSION}"
+        "daemon started listen={addr_str} (udp+tcp) protocol={PROTOCOL_VERSION}"
     ));
 
     let state = Arc::new(DaemonState {
         auth: Mutex::new(AuthStore::new()),
         sessions: Mutex::new(SessionManager::new()),
+        runtimes: Mutex::new(HashMap::new()),
+        rate_limiter: Mutex::new(AuthRateLimiter::default()),
+        unauth_tcp: UnauthConnLimiter::default(),
         logger,
         addr_str,
         pin_hex,
@@ -115,11 +131,28 @@ pub async fn run_daemon(
             tokio::spawn(async move {
                 match incoming.await {
                     Ok(conn) => {
-                        if let Err(err) =
-                            handle_authenticated_connection(conn, st, PtyLaunch::LoginShell).await
+                        let peer_ip = conn.remote_address().ip();
+                        let allowed = st
+                            .rate_limiter
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .allow(peer_ip, Instant::now());
+                        if !allowed {
+                            conn.close(1u32.into(), b"rate_limited");
+                            return;
+                        }
+                        if let Ok((send, recv)) = conn.accept_bi().await
+                            && let Err(err) = handle_stream_session(
+                                recv,
+                                send,
+                                st,
+                                peer_ip,
+                                AUTH_WAIT_TIMEOUT,
+                                PtyLaunch::LoginShell,
+                            )
+                            .await
                         {
-                            // Log only error variant/text, never secrets or raw bytes.
-                            eprintln!("hsl-server: session ended with error: {err}");
+                            eprintln!("hsl-server: QUIC session ended: {err}");
                         }
                     }
                     Err(err) => {
@@ -130,10 +163,63 @@ pub async fn run_daemon(
         }
     });
 
+    let tcp_state = Arc::clone(&state);
+    let tcp_task = tokio::spawn(async move {
+        while let Ok((stream, peer_addr)) = tcp_listener.accept().await {
+            let peer_ip = peer_addr.ip();
+            let allowed = tcp_state
+                .rate_limiter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .allow(peer_ip, Instant::now());
+            if !allowed {
+                continue;
+            }
+            let Some(unauth_guard) = tcp_state.unauth_tcp.try_acquire() else {
+                continue;
+            };
+            if configure_tcp_socket(&stream).is_err() {
+                continue;
+            }
+            let acceptor = tls_acceptor.clone();
+            let st = Arc::clone(&tcp_state);
+            tokio::spawn(async move {
+                let tls_res =
+                    tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
+                let tls_stream = match tls_res {
+                    Ok(Ok(s)) => s,
+                    _ => {
+                        st.rate_limiter
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .record_failure(peer_ip, Instant::now());
+                        return;
+                    }
+                };
+                // Drop unauth_guard only once authentication finishes or connection closes.
+                let (reader, writer) = tokio::io::split(tls_stream);
+                let _guard = unauth_guard;
+                if let Err(err) = handle_stream_session(
+                    reader,
+                    writer,
+                    st,
+                    peer_ip,
+                    AUTH_WAIT_TIMEOUT,
+                    PtyLaunch::LoginShell,
+                )
+                .await
+                {
+                    eprintln!("hsl-server: TCP fallback session ended: {err}");
+                }
+            });
+        }
+    });
+
     state.shutdown.notified().await;
     state.logger.log_line("daemon shutting down");
     ipc_task.abort();
     quic_task.abort();
+    tcp_task.abort();
     let _ = std::fs::remove_file(&paths.sock_path);
     Ok(())
 }
@@ -193,6 +279,14 @@ fn process_ipc_request(state: &DaemonState, req: IpcRequest) -> IpcResponse {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .kill_session(session_id);
+            if let Some(rt) = state
+                .runtimes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&session_id)
+            {
+                rt.terminate();
+            }
             IpcResponse::Killed { found }
         }
         IpcRequest::Shutdown => {

@@ -8,8 +8,12 @@ license.workspace = true
 hsl-proto.workspace = true
 quinn.workspace = true
 rustls.workspace = true
+tokio-rustls.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true

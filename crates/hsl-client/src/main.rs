@@ -1,7 +1,8 @@
 use std::env;
 use std::net::SocketAddr;
 
-use hsl_client::quic::{parse_pin_hex, run_authenticated_quic_session, run_quic_session};
+use hsl_client::fallback::{FallbackConfig, run_resilient_session};
+use hsl_client::quic::{parse_pin_hex, run_quic_session};
 use hsl_client::ssh::{parse_secret_hex, run_ssh_bootstrap};
 use hsl_client::terminal::TerminalGuard;
 use tokio::sync::mpsc;
@@ -253,18 +254,19 @@ async fn run_interactive(kind: SessionKind) -> ! {
             pin,
             token,
             force,
-        } => {
-            run_authenticated_quic_session(
-                addr,
-                pin,
-                token,
-                force,
-                input_rx,
-                |chunk| guard.write_stdout(chunk),
-                || guard.current_size(),
-            )
-            .await
-        }
+        } => run_resilient_session(
+            addr,
+            pin,
+            token,
+            force,
+            FallbackConfig::default(),
+            input_rx,
+            |chunk| guard.write_stdout(chunk),
+            || guard.current_size(),
+            |active| guard.set_kitty_pushed(active),
+        )
+        .await
+        .map(|(code, _kind)| code),
     };
 
     // Strict restore order:

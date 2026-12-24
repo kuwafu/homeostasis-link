@@ -1,10 +1,21 @@
 /// VT mode reset sequence emitted before closing or exiting.
 ///
 /// Disables bracketed paste and mouse tracking, resets SGR attributes, and shows the cursor.
-/// (Kitty keyboard protocol Pop is intentionally omitted here; it is sent only when a Push
-/// was observed on the server side.)
 pub const VT_DISABLE_SEQ: &[u8] =
     b"\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[0m\x1b[?25h";
+
+/// Kitty keyboard protocol pop sequence, emitted on exit **only** if server observed a Push.
+pub const VT_KITTY_POP_SEQ: &[u8] = b"\x1b[<u";
+
+/// Build the exit VT disable byte sequence, conditionally appending Kitty Pop only when pushed.
+pub fn build_vt_disable_seq(kitty_pushed: bool) -> Vec<u8> {
+    let mut seq = Vec::with_capacity(VT_DISABLE_SEQ.len() + VT_KITTY_POP_SEQ.len());
+    if kitty_pushed {
+        seq.extend_from_slice(VT_KITTY_POP_SEQ);
+    }
+    seq.extend_from_slice(VT_DISABLE_SEQ);
+    seq
+}
 
 /// Polling interval for `srWindow` terminal resize checks (150 ms).
 pub const RESIZE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
@@ -39,13 +50,14 @@ mod platform {
         SetConsoleOutputCP,
     };
 
-    use super::{TerminalSize, VT_DISABLE_SEQ};
+    use super::TerminalSize;
     use crate::error::ClientError;
 
     const CP_UTF8: u32 = 65001;
 
     static RESTORED: AtomicBool = AtomicBool::new(false);
     static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static KITTY_PUSHED: AtomicBool = AtomicBool::new(false);
     static SAVED_IN_MODE: AtomicU32 = AtomicU32::new(0);
     static SAVED_OUT_MODE: AtomicU32 = AtomicU32::new(0);
     static SAVED_IN_CP: AtomicU32 = AtomicU32::new(0);
@@ -88,7 +100,8 @@ mod platform {
             }
             // 2. Emit VT disable sequence while VT output mode is still active.
             let mut stdout = io::stdout();
-            let _ = stdout.write_all(VT_DISABLE_SEQ);
+            let disable = super::build_vt_disable_seq(KITTY_PUSHED.load(Ordering::SeqCst));
+            let _ = stdout.write_all(&disable);
             let _ = stdout.flush();
             // 3. Restore output mode and code pages.
             if is_console_handle(h_out) {
@@ -167,6 +180,10 @@ mod platform {
             Ok(Self)
         }
 
+        pub fn set_kitty_pushed(&self, active: bool) {
+            KITTY_PUSHED.store(active, Ordering::SeqCst);
+        }
+
         pub fn restore_and_disable_vt(&self) {
             restore_once();
         }
@@ -235,10 +252,11 @@ mod platform {
 
     use tokio::sync::mpsc;
 
-    use super::{TerminalSize, VT_DISABLE_SEQ};
+    use super::TerminalSize;
     use crate::error::ClientError;
 
     static RESTORED: AtomicBool = AtomicBool::new(false);
+    static KITTY_PUSHED: AtomicBool = AtomicBool::new(false);
 
     /// Non-Windows fallback guard (keeps Linux builds and tests working without Win32).
     pub struct TerminalGuard;
@@ -249,7 +267,12 @@ mod platform {
                 return Err(ClientError::NotATty);
             }
             RESTORED.store(false, Ordering::SeqCst);
+            KITTY_PUSHED.store(false, Ordering::SeqCst);
             Ok(Self)
+        }
+
+        pub fn set_kitty_pushed(&self, active: bool) {
+            KITTY_PUSHED.store(active, Ordering::SeqCst);
         }
 
         pub fn restore_and_disable_vt(&self) {
@@ -257,7 +280,8 @@ mod platform {
                 return;
             }
             let mut stdout = io::stdout().lock();
-            let _ = stdout.write_all(VT_DISABLE_SEQ);
+            let disable = super::build_vt_disable_seq(KITTY_PUSHED.load(Ordering::SeqCst));
+            let _ = stdout.write_all(&disable);
             let _ = stdout.flush();
         }
 
