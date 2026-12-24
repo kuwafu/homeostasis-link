@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hsl_proto::{
-    CertPin, FRAME_HEADER_LEN, Frame, MAX_FRAME_PAYLOAD_LEN, Stream1Message, StreamId, VersionAck,
-    VersionHello, build_pinned_client_config, encode_frame,
+    CertPin, FRAME_HEADER_LEN, Frame, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, SecretBytes,
+    Stream1Message, StreamId, VersionAck, VersionHello, build_pinned_client_config, encode_frame,
 };
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig as QuinnClientConfig, RecvStream, SendStream, TransportConfig};
@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 
 use crate::batch::OutputBatcher;
 use crate::error::ClientError;
+use crate::escape::{EscapeFilter, EscapeOutcome};
 use crate::terminal::{RESIZE_POLL_INTERVAL, TerminalSize};
 
 /// Parse a 64-character hexadecimal SHA-256 certificate pin (case-insensitive).
@@ -96,9 +97,9 @@ async fn read_frame_async(recv: &mut RecvStream) -> Result<Option<Frame>, Client
 pub async fn run_quic_session<FWrite, FSize>(
     addr: SocketAddr,
     pin: CertPin,
-    mut input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    mut write_out: FWrite,
-    mut get_size: FSize,
+    input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    write_out: FWrite,
+    get_size: FSize,
 ) -> Result<i32, ClientError>
 where
     FWrite: FnMut(&[u8]) -> std::io::Result<()>,
@@ -125,10 +126,89 @@ where
     if !ack.accepted {
         return Err(ClientError::ProtocolRejected {
             server_version: ack.server_version,
+            client_version: PROTOCOL_VERSION,
         });
     }
 
-    // 2. Send initial terminal size.
+    relay_loop(conn, endpoint, send, recv, input_rx, write_out, get_size).await
+}
+
+/// Open a QUIC connection, negotiate version, authenticate via one-time token, and relay I/O.
+pub async fn run_authenticated_quic_session<FWrite, FSize>(
+    addr: SocketAddr,
+    pin: CertPin,
+    token: SecretBytes,
+    force: bool,
+    input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    write_out: FWrite,
+    get_size: FSize,
+) -> Result<i32, ClientError>
+where
+    FWrite: FnMut(&[u8]) -> std::io::Result<()>,
+    FSize: FnMut() -> Option<TerminalSize>,
+{
+    let bind_addr: SocketAddr = if addr.is_ipv6() {
+        "[::]:0".parse().expect("valid ipv6 unspecified")
+    } else {
+        "0.0.0.0:0".parse().expect("valid ipv4 unspecified")
+    };
+    let mut endpoint = quinn::Endpoint::client(bind_addr)?;
+    endpoint.set_default_client_config(build_quinn_client_config(pin)?);
+
+    let conn = endpoint.connect(addr, "hsl.local")?.await?;
+    let (mut send, mut recv) = conn.open_bi().await?;
+
+    // 1. Version negotiation.
+    send.write_all(&VersionHello::current().encode()).await?;
+    let mut ack_buf = [0u8; VersionAck::WIRE_LEN];
+    recv.read_exact(&mut ack_buf).await?;
+    let ack = VersionAck::decode(&ack_buf)?;
+    if !ack.accepted {
+        return Err(ClientError::ProtocolRejected {
+            server_version: ack.server_version,
+            client_version: PROTOCOL_VERSION,
+        });
+    }
+
+    // 2. Authenticate with one-time bootstrap token (never logged or passed via argv).
+    let auth_msg = Stream1Message::AuthToken { token, force };
+    write_frame_async(&mut send, StreamId::Primary, &auth_msg.encode()?).await?;
+    let Some(frame) = read_frame_async(&mut recv).await? else {
+        return Err(ClientError::AuthRejected(
+            hsl_proto::DisconnectReason::AuthRejected,
+        ));
+    };
+    match Stream1Message::decode(&frame.payload)? {
+        Stream1Message::AuthAccepted { .. } => {}
+        Stream1Message::AuthRejected { reason } => {
+            conn.close(0u32.into(), b"auth_rejected");
+            endpoint.wait_idle().await;
+            return Err(ClientError::AuthRejected(reason));
+        }
+        _ => {
+            return Err(ClientError::AuthRejected(
+                hsl_proto::DisconnectReason::InvalidMessage,
+            ));
+        }
+    }
+
+    relay_loop(conn, endpoint, send, recv, input_rx, write_out, get_size).await
+}
+
+async fn relay_loop<FWrite, FSize>(
+    conn: quinn::Connection,
+    endpoint: quinn::Endpoint,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    mut input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut write_out: FWrite,
+    mut get_size: FSize,
+) -> Result<i32, ClientError>
+where
+    FWrite: FnMut(&[u8]) -> std::io::Result<()>,
+    FSize: FnMut() -> Option<TerminalSize>,
+{
+    // Send initial terminal size.
     let mut ctrl_seq: u64 = 0;
     let mut last_size = get_size();
     if let Some(size) = last_size {
@@ -141,9 +221,10 @@ where
         write_frame_async(&mut send, StreamId::Primary, &msg.encode()?).await?;
     }
 
-    // 3. Relay loop: Leading-edge 16 ms UTF-8 batching, input forwarding, srWindow polling.
+    // Relay loop: Leading-edge 16 ms UTF-8 batching, deferred `Enter -> ~.` FSM, srWindow polling.
     let mut input_seq: u64 = 0;
     let mut batcher = OutputBatcher::new();
+    let mut escape = EscapeFilter::new();
     let mut resize_tick = tokio::time::interval(RESIZE_POLL_INTERVAL);
     resize_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut exit_code: i32 = 0;
@@ -203,9 +284,28 @@ where
             maybe_input = input_rx.recv() => {
                 match maybe_input {
                     Some(data) if !data.is_empty() => {
-                        input_seq += 1;
-                        let msg = Stream1Message::Input { input_seq, data };
-                        write_frame_async(&mut send, StreamId::Primary, &msg.encode()?).await?;
+                        match escape.feed(&data) {
+                            EscapeOutcome::Forward(bytes) => {
+                                if !bytes.is_empty() {
+                                    input_seq += 1;
+                                    let msg = Stream1Message::Input { input_seq, data: bytes };
+                                    write_frame_async(&mut send, StreamId::Primary, &msg.encode()?).await?;
+                                }
+                            }
+                            EscapeOutcome::Disconnect { forward_before_disconnect } => {
+                                if !forward_before_disconnect.is_empty() {
+                                    input_seq += 1;
+                                    let msg = Stream1Message::Input {
+                                        input_seq,
+                                        data: forward_before_disconnect,
+                                    };
+                                    let _ = write_frame_async(&mut send, StreamId::Primary, &msg.encode()?).await;
+                                }
+                                let _ = send.finish();
+                                conn.close(0u32.into(), b"escape");
+                                break;
+                            }
+                        }
                     }
                     Some(_) => {}
                     None => {

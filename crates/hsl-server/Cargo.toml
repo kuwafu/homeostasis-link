@@ -5,6 +5,7 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+aws-lc-rs.workspace = true
 hsl-proto.workspace = true
 quinn.workspace = true
 rcgen.workspace = true

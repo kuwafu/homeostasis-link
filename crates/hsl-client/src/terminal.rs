@@ -66,7 +66,10 @@ mod platform {
         unsafe { GetFileType(handle) == FILE_TYPE_CHAR }
     }
 
-    /// Restore saved console modes and code pages, then emit the VT disable sequence once.
+    /// Restore terminal state in strict order:
+    /// 1. Restore input console mode
+    /// 2. Emit VT disable sequence (while VT output processing is still enabled)
+    /// 3. Restore output console mode and `CP_UTF8` code pages
     ///
     /// Safe to call from `Drop`, `SetConsoleCtrlHandler`, or a panic hook.
     pub fn restore_once() {
@@ -79,9 +82,15 @@ mod platform {
         unsafe {
             let h_in = stdin_handle();
             let h_out = stdout_handle();
+            // 1. Restore input mode first.
             if is_console_handle(h_in) {
                 let _ = SetConsoleMode(h_in, SAVED_IN_MODE.load(Ordering::SeqCst));
             }
+            // 2. Emit VT disable sequence while VT output mode is still active.
+            let mut stdout = io::stdout();
+            let _ = stdout.write_all(VT_DISABLE_SEQ);
+            let _ = stdout.flush();
+            // 3. Restore output mode and code pages.
             if is_console_handle(h_out) {
                 let _ = SetConsoleMode(h_out, SAVED_OUT_MODE.load(Ordering::SeqCst));
             }
@@ -94,9 +103,6 @@ mod platform {
                 let _ = SetConsoleOutputCP(out_cp);
             }
         }
-        let mut stdout = io::stdout();
-        let _ = stdout.write_all(VT_DISABLE_SEQ);
-        let _ = stdout.flush();
     }
 
     unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {

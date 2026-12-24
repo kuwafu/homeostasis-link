@@ -1,0 +1,377 @@
+use std::io::{self, BufRead, Read, Write};
+use std::net::SocketAddr;
+use std::os::unix::net::UnixListener as StdUnixListener;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use hsl_proto::PROTOCOL_VERSION;
+use nix::libc;
+use tokio::net::UnixListener;
+use tokio::sync::Notify;
+
+use crate::auth::AuthStore;
+use crate::cert::{format_pin_hex, generate_ephemeral_cert};
+use crate::error::ServerError;
+use crate::ipc::{
+    BOOTSTRAP_READY_MAGIC, IpcRequest, IpcResponse, bind_unix_socket, format_listen_addr,
+    read_ipc_msg, send_ipc_request, write_ipc_msg,
+};
+use crate::pty::PtyLaunch;
+use crate::quic::{build_quinn_server_config, handle_authenticated_connection};
+use crate::session::SessionManager;
+use crate::state::{
+    DaemonLock, RotatingLogger, StatePaths, check_linger_warning, cleanup_stale_sock,
+    detach_daemon_process,
+};
+
+/// Shared daemon state protected by lightweight synchronous mutexes.
+pub struct DaemonState {
+    pub auth: Mutex<AuthStore>,
+    pub sessions: Mutex<SessionManager>,
+    pub logger: RotatingLogger,
+    pub addr_str: String,
+    pub pin_hex: String,
+    pub shutdown: Notify,
+}
+
+/// Bind a QUIC UDP endpoint, optionally retrying when an interface address (e.g. `tailscale0`)
+/// is not yet available (`EADDRNOTAVAIL`).
+pub fn bind_quic_endpoint_with_retry(
+    quinn_cfg: quinn::ServerConfig,
+    addr: SocketAddr,
+    max_retries: usize,
+    retry_delay: Duration,
+) -> Result<quinn::Endpoint, ServerError> {
+    let mut attempt = 0;
+    loop {
+        match quinn::Endpoint::server(quinn_cfg.clone(), addr) {
+            Ok(ep) => return Ok(ep),
+            Err(err)
+                if err.raw_os_error() == Some(libc::EADDRNOTAVAIL) && attempt < max_retries =>
+            {
+                attempt += 1;
+                std::thread::sleep(retry_delay);
+            }
+            Err(err) => return Err(ServerError::Io(err)),
+        }
+    }
+}
+
+/// Run the single-user daemon holding `daemon.lock`, `daemon.sock`, and one fixed QUIC port.
+///
+/// If `detach` is true, this should be invoked after calling [`detach_daemon_process`]
+/// before starting the multi-threaded Tokio runtime.
+pub async fn run_daemon(
+    paths: StatePaths,
+    lock: DaemonLock,
+    addr: SocketAddr,
+    retry_bind: bool,
+) -> Result<(), ServerError> {
+    let _lock = lock;
+    let logger = RotatingLogger::new(paths.log_path.clone());
+    check_linger_warning(&logger);
+
+    let generated = generate_ephemeral_cert()?;
+    let pin_hex = format_pin_hex(&generated.pin);
+    let quinn_cfg = build_quinn_server_config(generated.tls_config)?;
+    let retries = if retry_bind { 10 } else { 0 };
+    let endpoint =
+        bind_quic_endpoint_with_retry(quinn_cfg, addr, retries, Duration::from_millis(500))?;
+    let local_addr = endpoint.local_addr()?;
+    let addr_str = format_listen_addr(local_addr);
+
+    let std_unix: StdUnixListener = bind_unix_socket(&paths.sock_path)?;
+    std_unix.set_nonblocking(true)?;
+    let unix_listener = UnixListener::from_std(std_unix)?;
+
+    logger.log_line(&format!(
+        "daemon started listen={addr_str} protocol={PROTOCOL_VERSION}"
+    ));
+
+    let state = Arc::new(DaemonState {
+        auth: Mutex::new(AuthStore::new()),
+        sessions: Mutex::new(SessionManager::new()),
+        logger,
+        addr_str,
+        pin_hex,
+        shutdown: Notify::new(),
+    });
+
+    let ipc_state = Arc::clone(&state);
+    let ipc_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = unix_listener.accept().await {
+            let st = Arc::clone(&ipc_state);
+            tokio::spawn(async move {
+                let _ = handle_ipc_connection(stream, st).await;
+            });
+        }
+    });
+
+    let quic_state = Arc::clone(&state);
+    let quic_task = tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let st = Arc::clone(&quic_state);
+            tokio::spawn(async move {
+                match incoming.await {
+                    Ok(conn) => {
+                        if let Err(err) =
+                            handle_authenticated_connection(conn, st, PtyLaunch::LoginShell).await
+                        {
+                            // Log only error variant/text, never secrets or raw bytes.
+                            eprintln!("hsl-server: session ended with error: {err}");
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("hsl-server: incoming QUIC error: {err}");
+                    }
+                }
+            });
+        }
+    });
+
+    state.shutdown.notified().await;
+    state.logger.log_line("daemon shutting down");
+    ipc_task.abort();
+    quic_task.abort();
+    let _ = std::fs::remove_file(&paths.sock_path);
+    Ok(())
+}
+
+async fn handle_ipc_connection(
+    stream: tokio::net::UnixStream,
+    state: Arc<DaemonState>,
+) -> Result<(), ServerError> {
+    let std_stream = stream.into_std()?;
+    std_stream.set_nonblocking(false)?;
+    tokio::task::spawn_blocking(move || {
+        let mut s = std_stream;
+        let payload = read_ipc_msg(&mut s)?;
+        let req = IpcRequest::decode(&payload)?;
+        let resp = process_ipc_request(&state, req);
+        write_ipc_msg(&mut s, &resp.encode())?;
+        Ok::<(), ServerError>(())
+    })
+    .await
+    .map_err(|_| ServerError::Ipc("IPC worker task panicked"))?
+}
+
+fn process_ipc_request(state: &DaemonState, req: IpcRequest) -> IpcResponse {
+    match req {
+        IpcRequest::Ping => IpcResponse::Pong {
+            protocol_version: PROTOCOL_VERSION,
+            addr: state.addr_str.clone(),
+            pin_hex: state.pin_hex.clone(),
+        },
+        IpcRequest::IssueToken { session_id, force } => {
+            let token = state
+                .auth
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .issue_token(session_id, force, Instant::now());
+            IpcResponse::TokenIssued {
+                protocol_version: PROTOCOL_VERSION,
+                addr: state.addr_str.clone(),
+                pin_hex: state.pin_hex.clone(),
+                token,
+            }
+        }
+        IpcRequest::ListSessions => {
+            let items = state
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .list_sessions();
+            IpcResponse::Sessions {
+                protocol_version: PROTOCOL_VERSION,
+                items,
+            }
+        }
+        IpcRequest::KillSession { session_id } => {
+            let found = state
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .kill_session(session_id);
+            IpcResponse::Killed { found }
+        }
+        IpcRequest::Shutdown => {
+            state.shutdown.notify_waiters();
+            IpcResponse::ShuttingDown
+        }
+    }
+}
+
+/// Prepare and detach the current process before creating the Tokio runtime.
+pub fn prepare_detached_daemon(paths: &StatePaths) -> Result<DaemonLock, ServerError> {
+    let lock = DaemonLock::acquire(paths)?;
+    let _ = cleanup_stale_sock(paths, &lock)?;
+    detach_daemon_process()?;
+    Ok(lock)
+}
+
+/// Ensure the background daemon is running and speaks the matching protocol version.
+pub fn ensure_daemon_running(
+    paths: &StatePaths,
+    listen_addr: SocketAddr,
+) -> Result<(), ServerError> {
+    if let Ok(resp) = send_ipc_request(&paths.sock_path, &IpcRequest::Ping) {
+        return check_ipc_version(&resp);
+    }
+
+    let exe = std::env::current_exe()?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("daemon")
+        .arg("--listen")
+        .arg(listen_addr.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Spawn detached so parent SSH session never hangs waiting on inherited pipes.
+    let _child = cmd.spawn()?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(resp) = send_ipc_request(&paths.sock_path, &IpcRequest::Ping) {
+            return check_ipc_version(&resp);
+        }
+        if Instant::now() >= deadline {
+            return Err(ServerError::InvalidState(
+                "timed out waiting for hsl-server daemon to start",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn check_ipc_version(resp: &IpcResponse) -> Result<(), ServerError> {
+    if let IpcResponse::Pong {
+        protocol_version, ..
+    } = resp
+        && *protocol_version != PROTOCOL_VERSION
+    {
+        return Err(ServerError::Proto(
+            hsl_proto::ProtoError::UnsupportedVersion {
+                peer: *protocol_version,
+                local: PROTOCOL_VERSION,
+            },
+        ));
+    }
+    Ok(())
+}
+
+/// Handle SSH `--bootstrap` protocol:
+/// 1. Ensure daemon is alive & version-compatible
+/// 2. Emit `HSL_READY_V1` magic line on stdout
+/// 3. Read one command line from stdin (`NEW`, `ATTACH <id> [FORCE]`, `LIST`, `KILL <id>`, `SHUTDOWN`)
+/// 4. Reply without passing any secrets via argv or logs.
+pub fn run_bootstrap(paths: &StatePaths, listen_addr: SocketAddr) -> Result<(), ServerError> {
+    ensure_daemon_running(paths, listen_addr)?;
+
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{BOOTSTRAP_READY_MAGIC}")?;
+    stdout.flush()?;
+
+    let stdin = io::stdin();
+    let mut line = String::new();
+    let mut reader = io::BufReader::new(stdin.lock());
+    let n = reader.read_line(&mut line)?;
+    if n == 0 {
+        return Ok(());
+    }
+    // Drain nothing else; respond to the single control request.
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    match parts.as_slice() {
+        ["NEW"] => emit_token_response(&mut stdout, paths, None, false)?,
+        ["ATTACH", id_str] => {
+            let id = id_str
+                .parse::<u64>()
+                .map_err(|_| ServerError::Ipc("invalid session id"))?;
+            emit_token_response(&mut stdout, paths, Some(id), false)?;
+        }
+        ["ATTACH", id_str, "FORCE"] => {
+            let id = id_str
+                .parse::<u64>()
+                .map_err(|_| ServerError::Ipc("invalid session id"))?;
+            emit_token_response(&mut stdout, paths, Some(id), true)?;
+        }
+        ["LIST"] => match send_ipc_request(&paths.sock_path, &IpcRequest::ListSessions)? {
+            IpcResponse::Sessions { items, .. } => {
+                writeln!(stdout, "OK {}", items.len())?;
+                for item in items {
+                    writeln!(
+                        stdout,
+                        "{}\t{}\t{}\t{}\t{}",
+                        item.session_id,
+                        item.created_at_secs,
+                        item.attached,
+                        item.key_generation,
+                        item.conn_seq
+                    )?;
+                }
+            }
+            IpcResponse::Error { message } => writeln!(stdout, "ERR {message}")?,
+            _ => return Err(ServerError::Ipc("unexpected IPC response")),
+        },
+        ["KILL", id_str] => {
+            let id = id_str
+                .parse::<u64>()
+                .map_err(|_| ServerError::Ipc("invalid session id"))?;
+            match send_ipc_request(
+                &paths.sock_path,
+                &IpcRequest::KillSession { session_id: id },
+            )? {
+                IpcResponse::Killed { found } => {
+                    writeln!(stdout, "OK {}", if found { "found" } else { "missing" })?;
+                }
+                IpcResponse::Error { message } => writeln!(stdout, "ERR {message}")?,
+                _ => return Err(ServerError::Ipc("unexpected IPC response")),
+            }
+        }
+        ["SHUTDOWN"] => {
+            let _ = send_ipc_request(&paths.sock_path, &IpcRequest::Shutdown)?;
+            writeln!(stdout, "OK")?;
+        }
+        _ => {
+            writeln!(stdout, "ERR unknown bootstrap command")?;
+        }
+    }
+    stdout.flush()?;
+    Ok(())
+}
+
+fn emit_token_response<W: Write>(
+    out: &mut W,
+    paths: &StatePaths,
+    session_id: Option<u64>,
+    force: bool,
+) -> Result<(), ServerError> {
+    let resp = send_ipc_request(
+        &paths.sock_path,
+        &IpcRequest::IssueToken { session_id, force },
+    )?;
+    match resp {
+        IpcResponse::TokenIssued {
+            addr,
+            pin_hex,
+            token,
+            ..
+        } => {
+            let mut token_hex = String::with_capacity(token.expose().len() * 2);
+            for b in token.expose() {
+                token_hex.push_str(&format!("{b:02x}"));
+            }
+            writeln!(out, "OK {addr} {pin_hex} {token_hex}")?;
+        }
+        IpcResponse::Error { message } => writeln!(out, "ERR {message}")?,
+        _ => return Err(ServerError::Ipc("unexpected IPC response")),
+    }
+    Ok(())
+}
+
+/// Helper to read all remaining bytes from a reader (kept tiny for tests).
+pub fn read_all_bytes<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    r.read_to_end(&mut out)?;
+    Ok(out)
+}

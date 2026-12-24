@@ -34,8 +34,23 @@ pub enum ServerError {
     #[error("unix syscall error: {0}")]
     Nix(#[from] nix::Error),
 
+    #[error("daemon lock is already held by another hsl-server instance")]
+    AlreadyLocked,
+
+    #[error("daemon socket is already live")]
+    AlreadyRunning,
+
+    #[error("maximum session limit ({0}) reached")]
+    MaxSessionsReached(usize),
+
+    #[error("authentication rejected: {0:?}")]
+    AuthRejected(hsl_proto::DisconnectReason),
+
     #[error("unexpected end of QUIC stream")]
     StreamClosed,
+
+    #[error("IPC protocol error: {0}")]
+    Ipc(&'static str),
 
     #[error("invalid server state: {0}")]
     InvalidState(&'static str),

@@ -1,19 +1,36 @@
 use std::env;
 use std::net::SocketAddr;
 
-use hsl_client::quic::{parse_pin_hex, run_quic_session};
+use hsl_client::quic::{parse_pin_hex, run_authenticated_quic_session, run_quic_session};
+use hsl_client::ssh::{parse_secret_hex, run_ssh_bootstrap};
 use hsl_client::terminal::TerminalGuard;
 use tokio::sync::mpsc;
 
-struct CliArgs {
-    addr: SocketAddr,
-    pin_hex: String,
+enum CliMode {
+    /// Phase 1 manual connection (`hsl --addr <ADDR> --pin <HEX>`).
+    Manual { addr: SocketAddr, pin_hex: String },
+    /// Phase 2 SSH-bootstrapped connection (`hsl <host> [--attach <ID>] [--force|-d]`).
+    Connect {
+        host: String,
+        attach: Option<u64>,
+        force: bool,
+    },
+    /// Thin SSH wrapper for `hsl <host> --list`.
+    List { host: String },
+    /// Thin SSH wrapper for `hsl <host> --kill <ID>`.
+    Kill { host: String, session_id: u64 },
 }
 
-fn parse_args() -> Result<CliArgs, String> {
+fn parse_args() -> Result<CliMode, String> {
     let mut args = env::args().skip(1);
     let mut addr: Option<String> = None;
     let mut pin: Option<String> = None;
+    let mut host: Option<String> = None;
+    let mut list = false;
+    let mut kill_id: Option<u64> = None;
+    let mut attach_id: Option<u64> = None;
+    let mut force = false;
+
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--addr" => {
@@ -28,42 +45,187 @@ fn parse_args() -> Result<CliArgs, String> {
                         .ok_or_else(|| "--pin requires <SHA256_HEX>".to_string())?,
                 );
             }
+            "--list" => list = true,
+            "--force" | "-d" => force = true,
+            "--kill" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--kill requires <SESSION_ID>".to_string())?;
+                kill_id = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid session id: {raw}"))?,
+                );
+            }
+            "--attach" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--attach requires <SESSION_ID>".to_string())?;
+                attach_id = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid session id: {raw}"))?,
+                );
+            }
             "-h" | "--help" => {
-                println!("Usage: hsl --addr <ADDR:PORT> --pin <SHA256_HEX>");
+                println!(
+                    "Usage:\n  hsl --addr <ADDR:PORT> --pin <SHA256_HEX>\n  hsl <host> [--attach <ID>] [--force|-d]\n  hsl <host> --list\n  hsl <host> --kill <ID>"
+                );
                 std::process::exit(0);
             }
-            other => return Err(format!("unknown argument: {other}")),
+            other if other.starts_with('-') => {
+                return Err(format!("unknown argument: {other}"));
+            }
+            positional => {
+                if host.is_some() {
+                    return Err(format!("unexpected argument: {positional}"));
+                }
+                host = Some(positional.to_string());
+            }
         }
     }
-    let addr_raw = addr.ok_or_else(|| "missing required --addr <ADDR:PORT>".to_string())?;
-    let parsed_addr = addr_raw
-        .parse::<SocketAddr>()
-        .map_err(|e| format!("invalid --addr '{addr_raw}': {e}"))?;
-    let pin_hex = pin.ok_or_else(|| "missing required --pin <SHA256_HEX>".to_string())?;
-    Ok(CliArgs {
-        addr: parsed_addr,
-        pin_hex,
-    })
+
+    if let Some(addr_raw) = addr {
+        let parsed_addr = addr_raw
+            .parse::<SocketAddr>()
+            .map_err(|e| format!("invalid --addr '{addr_raw}': {e}"))?;
+        let pin_hex = pin.ok_or_else(|| "missing required --pin <SHA256_HEX>".to_string())?;
+        return Ok(CliMode::Manual {
+            addr: parsed_addr,
+            pin_hex,
+        });
+    }
+
+    let host = host.ok_or_else(|| "missing <host> (or --addr/--pin)".to_string())?;
+    if list {
+        Ok(CliMode::List { host })
+    } else if let Some(session_id) = kill_id {
+        Ok(CliMode::Kill { host, session_id })
+    } else {
+        Ok(CliMode::Connect {
+            host,
+            attach: attach_id,
+            force,
+        })
+    }
 }
 
 #[tokio::main]
 async fn main() {
-    let args = match parse_args() {
-        Ok(a) => a,
+    let mode = match parse_args() {
+        Ok(m) => m,
         Err(msg) => {
             eprintln!("hsl: {msg}");
             std::process::exit(2);
         }
     };
 
-    let pin = match parse_pin_hex(&args.pin_hex) {
-        Ok(p) => p,
-        Err(err) => {
-            eprintln!("hsl: {err}");
-            std::process::exit(2);
+    match mode {
+        CliMode::List { host } => match run_ssh_bootstrap(&host, "LIST") {
+            Ok(lines) => {
+                for line in lines.iter().skip(1) {
+                    println!("{line}");
+                }
+            }
+            Err(err) => {
+                eprintln!("hsl: {err}");
+                std::process::exit(1);
+            }
+        },
+        CliMode::Kill { host, session_id } => {
+            match run_ssh_bootstrap(&host, &format!("KILL {session_id}")) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("hsl: {err}");
+                    std::process::exit(1);
+                }
+            }
         }
-    };
+        CliMode::Manual { addr, pin_hex } => {
+            let pin = match parse_pin_hex(&pin_hex) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("hsl: {err}");
+                    std::process::exit(2);
+                }
+            };
+            run_interactive(SessionKind::Manual { addr, pin }).await;
+        }
+        CliMode::Connect {
+            host,
+            attach,
+            force,
+        } => {
+            let req = match (attach, force) {
+                (None, _) => "NEW".to_string(),
+                (Some(id), false) => format!("ATTACH {id}"),
+                (Some(id), true) => format!("ATTACH {id} FORCE"),
+            };
+            let lines = match run_ssh_bootstrap(&host, &req) {
+                Ok(l) => l,
+                Err(err) => {
+                    eprintln!("hsl: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let Some(first) = lines.first() else {
+                eprintln!("hsl: empty bootstrap response");
+                std::process::exit(1);
+            };
+            let parts: Vec<&str> = first.split_whitespace().collect();
+            if parts.len() != 4 || parts[0] != "OK" {
+                eprintln!("hsl: bootstrap failed: {first}");
+                std::process::exit(1);
+            }
+            let addr = match parts[1].parse::<SocketAddr>() {
+                Ok(a) => a,
+                Err(err) => {
+                    eprintln!("hsl: invalid server addr from bootstrap: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let pin = match parse_pin_hex(parts[2]) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("hsl: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let token = match parse_secret_hex(parts[3]) {
+                Ok(t) => t,
+                Err(err) => {
+                    eprintln!("hsl: {err}");
+                    std::process::exit(1);
+                }
+            };
 
+            run_interactive(SessionKind::Authenticated {
+                addr,
+                pin,
+                token,
+                force,
+            })
+            .await;
+        }
+    }
+}
+
+enum SessionKind {
+    Manual {
+        addr: SocketAddr,
+        pin: hsl_proto::CertPin,
+    },
+    Authenticated {
+        addr: SocketAddr,
+        pin: hsl_proto::CertPin,
+        token: hsl_proto::SecretBytes,
+        force: bool,
+    },
+}
+
+async fn run_interactive(kind: SessionKind) -> ! {
     let guard = match TerminalGuard::enter_raw() {
         Ok(g) => g,
         Err(err) => {
@@ -75,16 +237,38 @@ async fn main() {
     let (input_tx, input_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     guard.spawn_input_reader(input_tx);
 
-    let result = run_quic_session(
-        args.addr,
-        pin,
-        input_rx,
-        |chunk| guard.write_stdout(chunk),
-        || guard.current_size(),
-    )
-    .await;
+    let result = match kind {
+        SessionKind::Manual { addr, pin } => {
+            run_quic_session(
+                addr,
+                pin,
+                input_rx,
+                |chunk| guard.write_stdout(chunk),
+                || guard.current_size(),
+            )
+            .await
+        }
+        SessionKind::Authenticated {
+            addr,
+            pin,
+            token,
+            force,
+        } => {
+            run_authenticated_quic_session(
+                addr,
+                pin,
+                token,
+                force,
+                input_rx,
+                |chunk| guard.write_stdout(chunk),
+                || guard.current_size(),
+            )
+            .await
+        }
+    };
 
-    // Order required by spec: restore console mode/CP_UTF8 -> emit VT disable -> process::exit.
+    // Strict restore order:
+    // 1. restore input mode -> 2. emit VT disable sequence -> 3. restore output mode/CP_UTF8 -> 4. process::exit.
     guard.restore_and_disable_vt();
     match result {
         Ok(code) => std::process::exit(code),

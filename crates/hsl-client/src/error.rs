@@ -30,8 +30,27 @@ pub enum ClientError {
     #[error("terminal is not an interactive TTY")]
     NotATty,
 
-    #[error("server rejected protocol version: server={server_version}")]
-    ProtocolRejected { server_version: u16 },
+    #[error(
+        "protocol version mismatch (server={server_version}, client={client_version}); stop or restart hsl-server and retry"
+    )]
+    ProtocolRejected {
+        server_version: u16,
+        client_version: u16,
+    },
+
+    #[error("authentication rejected: {0:?}")]
+    AuthRejected(hsl_proto::DisconnectReason),
+
+    #[error(
+        "SSH config file contains a BOM (remove BOM manually; temporary -F generation is disabled): {0}"
+    )]
+    SshConfigBom(String),
+
+    #[error("SSH command failed: {0}")]
+    SshFailed(String),
+
+    #[error("bootstrap readiness magic not received from remote hsl-server")]
+    BootstrapMissingReady,
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

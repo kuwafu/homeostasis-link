@@ -4,47 +4,249 @@ use std::net::SocketAddr;
 use hsl_server::cert::{format_pin_hex, generate_ephemeral_cert};
 use hsl_server::quic::{DEFAULT_LISTEN_PORT, build_quinn_server_config, handle_connection};
 
-fn parse_listen_addr() -> Result<SocketAddr, String> {
-    let mut args = env::args().skip(1);
-    let mut listen: Option<String> = None;
+enum CommandMode {
+    /// Phase 1 manual single-process listener (`hsl-server [--listen <ADDR>]`).
+    Manual {
+        listen: SocketAddr,
+    },
+    /// Phase 2 background daemon (`hsl-server daemon [--listen <ADDR>] [--foreground] [--retry-bind]`).
+    Daemon {
+        listen: SocketAddr,
+        foreground: bool,
+        retry_bind: bool,
+    },
+    /// SSH bootstrap bridge (`hsl-server --bootstrap [--listen <ADDR>]`).
+    Bootstrap {
+        listen: SocketAddr,
+    },
+    /// Local admin CLI via `daemon.sock`.
+    List,
+    Kill {
+        session_id: u64,
+    },
+    Attach {
+        session_id: u64,
+        force: bool,
+    },
+    Shutdown,
+}
+
+fn parse_args() -> Result<CommandMode, String> {
+    let mut args = env::args().skip(1).peekable();
+    let default_addr = || format!("127.0.0.1:{DEFAULT_LISTEN_PORT}");
+
+    let mut is_daemon = false;
+    let mut is_bootstrap = false;
+    let mut foreground = false;
+    let mut retry_bind = false;
+    let mut listen_raw: Option<String> = None;
+    let mut list = false;
+    let mut shutdown = false;
+    let mut kill_id: Option<u64> = None;
+    let mut attach_id: Option<u64> = None;
+    let mut force = false;
+
+    if let Some(first) = args.peek()
+        && first == "daemon"
+    {
+        is_daemon = true;
+        args.next();
+    }
+
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--listen" => {
-                let val = args
+                listen_raw = Some(
+                    args.next()
+                        .ok_or_else(|| "--listen requires <ADDR:PORT>".to_string())?,
+                );
+            }
+            "--foreground" => foreground = true,
+            "--retry-bind" => retry_bind = true,
+            "--bootstrap" => is_bootstrap = true,
+            "--list" => list = true,
+            "--shutdown" => shutdown = true,
+            "--force" | "-d" => force = true,
+            "--kill" => {
+                let raw = args
                     .next()
-                    .ok_or_else(|| "--listen requires a socket address".to_string())?;
-                listen = Some(val);
+                    .ok_or_else(|| "--kill requires <SESSION_ID>".to_string())?;
+                kill_id = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid session id: {raw}"))?,
+                );
+            }
+            "--attach" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--attach requires <SESSION_ID>".to_string())?;
+                attach_id = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid session id: {raw}"))?,
+                );
             }
             "-h" | "--help" => {
-                println!("Usage: hsl-server [--listen <ADDR:PORT>]");
+                println!(
+                    "Usage:\n  hsl-server [--listen <ADDR:PORT>]\n  hsl-server daemon [--listen <ADDR:PORT>] [--foreground] [--retry-bind]\n  hsl-server --bootstrap [--listen <ADDR:PORT>]\n  hsl-server --list | --kill <ID> | --attach <ID> [--force|-d] | --shutdown"
+                );
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    let raw = listen.unwrap_or_else(|| format!("127.0.0.1:{DEFAULT_LISTEN_PORT}"));
-    raw.parse::<SocketAddr>()
-        .map_err(|e| format!("invalid --listen address '{raw}': {e}"))
+
+    let parse_addr = |raw: Option<String>| -> Result<SocketAddr, String> {
+        let s = raw.unwrap_or_else(default_addr);
+        s.parse::<SocketAddr>()
+            .map_err(|e| format!("invalid --listen address '{s}': {e}"))
+    };
+
+    if is_daemon {
+        Ok(CommandMode::Daemon {
+            listen: parse_addr(listen_raw)?,
+            foreground,
+            retry_bind,
+        })
+    } else if is_bootstrap {
+        Ok(CommandMode::Bootstrap {
+            listen: parse_addr(listen_raw)?,
+        })
+    } else if list {
+        Ok(CommandMode::List)
+    } else if shutdown {
+        Ok(CommandMode::Shutdown)
+    } else if let Some(session_id) = kill_id {
+        Ok(CommandMode::Kill { session_id })
+    } else if let Some(session_id) = attach_id {
+        Ok(CommandMode::Attach { session_id, force })
+    } else {
+        Ok(CommandMode::Manual {
+            listen: parse_addr(listen_raw)?,
+        })
+    }
 }
 
-#[tokio::main]
-async fn main() {
-    let addr = match parse_listen_addr() {
-        Ok(a) => a,
+fn main() {
+    let mode = match parse_args() {
+        Ok(m) => m,
         Err(msg) => {
             eprintln!("hsl-server: {msg}");
             std::process::exit(2);
         }
     };
 
-    if let Err(err) = run(addr).await {
+    if let Err(err) = dispatch(mode) {
         eprintln!("hsl-server: {err}");
         std::process::exit(1);
     }
 }
 
 #[cfg(unix)]
-async fn run(addr: SocketAddr) -> Result<(), hsl_server::ServerError> {
+fn dispatch(mode: CommandMode) -> Result<(), hsl_server::ServerError> {
+    use hsl_server::daemon::{prepare_detached_daemon, run_bootstrap, run_daemon};
+    use hsl_server::ipc::{IpcRequest, IpcResponse, send_ipc_request};
+    use hsl_server::state::{DaemonLock, StatePaths, cleanup_stale_sock};
+
+    match mode {
+        CommandMode::Manual { listen } => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(run_manual(listen))
+        }
+        CommandMode::Daemon {
+            listen,
+            foreground,
+            retry_bind,
+        } => {
+            let paths = StatePaths::default_user()?;
+            let lock = if foreground {
+                let l = DaemonLock::acquire(&paths)?;
+                let _ = cleanup_stale_sock(&paths, &l)?;
+                l
+            } else {
+                // Detach BEFORE creating the multi-threaded Tokio runtime.
+                prepare_detached_daemon(&paths)?
+            };
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(run_daemon(paths, lock, listen, retry_bind))
+        }
+        CommandMode::Bootstrap { listen } => {
+            let paths = StatePaths::default_user()?;
+            run_bootstrap(&paths, listen)
+        }
+        CommandMode::List => {
+            let paths = StatePaths::default_user()?;
+            match send_ipc_request(&paths.sock_path, &IpcRequest::ListSessions)? {
+                IpcResponse::Sessions { items, .. } => {
+                    for item in items {
+                        println!(
+                            "{}\t{}\t{}\t{}\t{}",
+                            item.session_id,
+                            item.created_at_secs,
+                            item.attached,
+                            item.key_generation,
+                            item.conn_seq
+                        );
+                    }
+                    Ok(())
+                }
+                IpcResponse::Error { message } => {
+                    eprintln!("hsl-server: {message}");
+                    Ok(())
+                }
+                _ => Err(hsl_server::ServerError::Ipc("unexpected IPC response")),
+            }
+        }
+        CommandMode::Kill { session_id } => {
+            let paths = StatePaths::default_user()?;
+            match send_ipc_request(&paths.sock_path, &IpcRequest::KillSession { session_id })? {
+                IpcResponse::Killed { found: true } => {
+                    println!("killed session {session_id}");
+                    Ok(())
+                }
+                IpcResponse::Killed { found: false } => {
+                    Err(hsl_server::ServerError::InvalidState("session not found"))
+                }
+                IpcResponse::Error { message } => {
+                    eprintln!("hsl-server: {message}");
+                    Err(hsl_server::ServerError::Ipc("kill rejected"))
+                }
+                _ => Err(hsl_server::ServerError::Ipc("unexpected IPC response")),
+            }
+        }
+        CommandMode::Attach { session_id, force } => {
+            let paths = StatePaths::default_user()?;
+            match send_ipc_request(
+                &paths.sock_path,
+                &IpcRequest::IssueToken {
+                    session_id: Some(session_id),
+                    force,
+                },
+            )? {
+                IpcResponse::TokenIssued { addr, pin_hex, .. } => {
+                    println!("ready {addr} {pin_hex}");
+                    Ok(())
+                }
+                IpcResponse::Error { message } => {
+                    eprintln!("hsl-server: {message}");
+                    Err(hsl_server::ServerError::Ipc("attach rejected"))
+                }
+                _ => Err(hsl_server::ServerError::Ipc("unexpected IPC response")),
+            }
+        }
+        CommandMode::Shutdown => {
+            let paths = StatePaths::default_user()?;
+            let _ = send_ipc_request(&paths.sock_path, &IpcRequest::Shutdown)?;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn run_manual(addr: SocketAddr) -> Result<(), hsl_server::ServerError> {
     let generated = generate_ephemeral_cert()?;
     let pin_hex = format_pin_hex(&generated.pin);
     let quinn_cfg = build_quinn_server_config(generated.tls_config)?;
@@ -75,7 +277,7 @@ async fn run(addr: SocketAddr) -> Result<(), hsl_server::ServerError> {
 }
 
 #[cfg(not(unix))]
-async fn run(_addr: SocketAddr) -> Result<(), hsl_server::ServerError> {
+fn dispatch(_mode: CommandMode) -> Result<(), hsl_server::ServerError> {
     Err(hsl_server::ServerError::InvalidState(
         "hsl-server is supported on Unix platforms only",
     ))
