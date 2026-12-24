@@ -105,6 +105,7 @@ async fn second_transient_disconnect_reconnects_after_health_reset() {
                         session_id: 1,
                         key_generation: 1,
                         conn_seq: 1,
+                        expect_catchup: false,
                         reconnect_key: SecretKey32::new([0x22; 32]),
                     };
                     let f = encode_frame(StreamId::Primary, &ok.encode().unwrap()).unwrap();
@@ -219,6 +220,7 @@ async fn local_input_does_not_reset_last_traffic_dead_timer() {
             session_id: 1,
             key_generation: 1,
             conn_seq: 1,
+            expect_catchup: false,
             reconnect_key: SecretKey32::new([0x44; 32]),
         };
         let f = encode_frame(StreamId::Primary, &ok.encode().unwrap()).unwrap();

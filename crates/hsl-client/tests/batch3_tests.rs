@@ -168,6 +168,7 @@ async fn output_gap_resets_client_parsers_without_leaking_stale_prefix() {
                 session_id: 1,
                 key_generation: 1,
                 conn_seq: 1,
+                expect_catchup: false,
                 reconnect_key: SecretKey32::new([0x77; 32]),
             },
             // Incomplete OSC 52 sequence right before OutputGap.
@@ -286,6 +287,7 @@ async fn gap_recovery_does_not_advance_last_received_seq_on_reconnect() {
                 session_id: 1,
                 key_generation: 1,
                 conn_seq: 1,
+                expect_catchup: false,
                 reconnect_key: SecretKey32::new([0x55; 32]),
             },
             Stream1Message::OutputGap {
@@ -390,6 +392,7 @@ async fn input_during_catchup_is_held_and_sent_in_order_after_catchup_end() {
             session_id: 1,
             key_generation: 1,
             conn_seq: 1,
+            expect_catchup: false,
             reconnect_key: SecretKey32::new([0x66; 32]),
         };
         tls1.write_all(&encode_frame(StreamId::Primary, &ok.encode().unwrap()).unwrap())

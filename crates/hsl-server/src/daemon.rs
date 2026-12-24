@@ -172,6 +172,7 @@ pub async fn run_daemon(
                                     quic_conn: Some(conn.clone()),
                                     lowat_probe: None,
                                     logger: Some(st.logger.clone()),
+                                    ..StreamExtras::default()
                                 };
                                 let logger = st.logger.clone();
                                 if let Err(err) = handle_stream_session_with_extras(
@@ -256,6 +257,7 @@ pub async fn run_daemon(
                     quic_conn: None,
                     lowat_probe,
                     logger: Some(st.logger.clone()),
+                    ..StreamExtras::default()
                 };
                 let logger = st.logger.clone();
                 let (reader, writer) = tokio::io::split(tls_stream);
@@ -355,6 +357,46 @@ async fn handle_ipc_connection(
     .map_err(|_| ServerError::Ipc("IPC worker task panicked"))?
 }
 
+/// Reap PTY sessions that exited naturally while detached (`kick_tx.is_none()`).
+///
+/// Live sessions are never touched (no TTL auto-expiry per SPEC.md).
+pub fn reap_exited_detached(state: &DaemonState) -> usize {
+    let exited_ids: Vec<u64> = state
+        .runtimes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|(_, rt)| rt.exit_rx.borrow().is_some())
+        .map(|(id, _)| *id)
+        .collect();
+    if exited_ids.is_empty() {
+        return 0;
+    }
+    let mut reaped_ids = Vec::new();
+    {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for sid in exited_ids {
+            if sessions.remove_if_detached(sid) {
+                reaped_ids.push(sid);
+            }
+        }
+    }
+    if reaped_ids.is_empty() {
+        return 0;
+    }
+    let mut runtimes = state
+        .runtimes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for sid in &reaped_ids {
+        runtimes.remove(sid);
+    }
+    reaped_ids.len()
+}
+
 fn process_ipc_request(state: &DaemonState, req: IpcRequest) -> IpcResponse {
     match req {
         IpcRequest::Ping => IpcResponse::Pong {
@@ -363,6 +405,7 @@ fn process_ipc_request(state: &DaemonState, req: IpcRequest) -> IpcResponse {
             pin_hex: state.pin_hex.clone(),
         },
         IpcRequest::IssueToken { session_id, force } => {
+            reap_exited_detached(state);
             let token = state
                 .auth
                 .lock()
@@ -376,6 +419,7 @@ fn process_ipc_request(state: &DaemonState, req: IpcRequest) -> IpcResponse {
             }
         }
         IpcRequest::ListSessions => {
+            reap_exited_detached(state);
             let items = state
                 .sessions
                 .lock()

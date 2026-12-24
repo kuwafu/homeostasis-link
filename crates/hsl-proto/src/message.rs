@@ -62,6 +62,7 @@ pub enum Stream1Message {
         session_id: u64,
         key_generation: u64,
         conn_seq: u64,
+        expect_catchup: bool,
         reconnect_key: SecretKey32,
     },
     AuthRejected {
@@ -155,12 +156,14 @@ impl Stream1Message {
                 session_id,
                 key_generation,
                 conn_seq,
+                expect_catchup,
                 reconnect_key,
             } => {
                 buf.push(0x04);
                 buf.extend_from_slice(&session_id.to_be_bytes());
                 buf.extend_from_slice(&key_generation.to_be_bytes());
                 buf.extend_from_slice(&conn_seq.to_be_bytes());
+                buf.push(u8::from(*expect_catchup));
                 buf.extend_from_slice(reconnect_key.expose());
             }
             Self::AuthRejected { reason } => {
@@ -281,6 +284,7 @@ impl Stream1Message {
                 session_id: r.u64()?,
                 key_generation: r.u64()?,
                 conn_seq: r.u64()?,
+                expect_catchup: r.bool()?,
                 reconnect_key: SecretKey32::new(r.fixed::<RECONNECT_KEY_LEN>()?),
             },
             0x05 => Self::AuthRejected {

@@ -326,6 +326,7 @@ fn stream1_and_stream2_roundtrip_and_limits() {
             session_id: 42,
             key_generation: 3,
             conn_seq: 9,
+            expect_catchup: false,
             reconnect_key: SecretKey32::new([0x11u8; 32]),
         },
         Stream1Message::AuthRejected {
@@ -480,6 +481,7 @@ fn secret_constant_time_eq_and_debug_redaction() {
         session_id: 1,
         key_generation: 2,
         conn_seq: 3,
+        expect_catchup: true,
         reconnect_key: k1,
     };
     assert!(!format!("{msg_accepted:?}").contains("a5"));

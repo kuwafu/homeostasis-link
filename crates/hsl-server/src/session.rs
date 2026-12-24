@@ -181,18 +181,49 @@ impl SessionManager {
     }
 
     /// Mark the active connection detached without destroying the session.
-    pub fn mark_detached(&mut self, session_id: u64, conn_seq: u64) {
+    ///
+    /// Requires both `key_generation` and `conn_seq` to match so a kicked older
+    /// connection (e.g. gen=1, conn_seq=1) cannot clear a `--force` takeover
+    /// (gen=2, conn_seq=1).
+    pub fn mark_detached(&mut self, session_id: u64, key_generation: u64, conn_seq: u64) {
         if let Some(rec) = self.sessions.get_mut(&session_id)
+            && rec.key_generation == key_generation
             && rec.conn_seq == conn_seq
         {
             rec.kick_tx = None;
         }
     }
 
-    /// Remove a session only if `conn_seq` is still the latest connection (prevents races on reconnect).
-    pub fn remove_if_current(&mut self, session_id: u64, conn_seq: u64) -> bool {
+    /// Remove a session only if both `key_generation` and `conn_seq` match the active connection.
+    pub fn remove_if_current(
+        &mut self,
+        session_id: u64,
+        key_generation: u64,
+        conn_seq: u64,
+    ) -> bool {
         if let Some(rec) = self.sessions.get(&session_id)
+            && rec.key_generation == key_generation
             && rec.conn_seq == conn_seq
+        {
+            self.sessions.remove(&session_id);
+            return true;
+        }
+        false
+    }
+
+    /// Returns `true` if `(key_generation, conn_seq)` is still the active owner of `session_id`.
+    pub fn is_current(&self, session_id: u64, key_generation: u64, conn_seq: u64) -> bool {
+        self.sessions
+            .get(&session_id)
+            .is_some_and(|rec| rec.key_generation == key_generation && rec.conn_seq == conn_seq)
+    }
+
+    /// Remove `session_id` only if it currently has no attached client (`kick_tx.is_none()`).
+    pub fn remove_if_detached(&mut self, session_id: u64) -> bool {
+        if self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|rec| rec.kick_tx.is_none())
         {
             self.sessions.remove(&session_id);
             return true;

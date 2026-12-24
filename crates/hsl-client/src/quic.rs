@@ -221,6 +221,18 @@ where
         write_frame_async(&mut send, StreamId::Primary, &msg.encode()?).await?;
     }
 
+    // Dedicated reader task ensures `read_frame_async` is never dropped mid-frame inside `select!`.
+    let (s1_tx, mut s1_rx) = mpsc::channel::<Result<Option<Frame>, ClientError>>(64);
+    let reader_task = tokio::spawn(async move {
+        loop {
+            let res = read_frame_async(&mut recv).await;
+            let stop = !matches!(res, Ok(Some(_)));
+            if s1_tx.send(res).await.is_err() || stop {
+                break;
+            }
+        }
+    });
+
     // Relay loop: Leading-edge 16 ms UTF-8 batching, deferred `Enter -> ~.` FSM, srWindow polling.
     let mut input_seq: u64 = 0;
     let mut batcher = OutputBatcher::new();
@@ -228,6 +240,7 @@ where
     let mut resize_tick = tokio::time::interval(RESIZE_POLL_INTERVAL);
     resize_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut exit_code: i32 = 0;
+    let mut loop_err: Option<ClientError> = None;
 
     loop {
         let flush_sleep = async {
@@ -240,9 +253,13 @@ where
         };
 
         tokio::select! {
-            frame_res = read_frame_async(&mut recv) => {
-                match frame_res? {
-                    Some(frame) if frame.stream == StreamId::Primary => {
+            maybe_frame = s1_rx.recv() => {
+                let frame_res = match maybe_frame {
+                    Some(res) => res,
+                    None => Ok(None),
+                };
+                match frame_res {
+                    Ok(Some(frame)) if frame.stream == StreamId::Primary => {
                         match Stream1Message::decode(&frame.payload)? {
                             Stream1Message::PtyOutput { data, .. } => {
                                 if let Some(chunk) = batcher.push(&data, Instant::now()) {
@@ -267,11 +284,15 @@ where
                             _ => {}
                         }
                     }
-                    Some(_) => {}
-                    None => {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
                         if let Some(rest) = batcher.flush_all(Instant::now()) {
                             write_out(&rest)?;
                         }
+                        break;
+                    }
+                    Err(err) => {
+                        loop_err = Some(err);
                         break;
                     }
                 }
@@ -332,6 +353,10 @@ where
         }
     }
 
+    reader_task.abort();
     endpoint.wait_idle().await;
+    if let Some(err) = loop_err {
+        return Err(err);
+    }
     Ok(exit_code)
 }

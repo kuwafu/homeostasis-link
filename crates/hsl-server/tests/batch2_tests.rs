@@ -277,6 +277,7 @@ mod batch2_regression_tests {
                     key_generation,
                     conn_seq,
                     reconnect_key,
+                    ..
                 } => (session_id, key_generation, conn_seq, reconnect_key),
                 other => panic!("expected AuthAccepted, got {other:?}"),
             };
@@ -524,6 +525,7 @@ mod batch2_regression_tests {
                 quic_conn: Some(conn.clone()),
                 lowat_probe: None,
                 logger: Some(st.logger.clone()),
+                ..StreamExtras::default()
             };
             handle_stream_session_with_extras(
                 recv,

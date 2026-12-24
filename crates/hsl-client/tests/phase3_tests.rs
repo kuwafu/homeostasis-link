@@ -195,6 +195,7 @@ async fn replaced_by_new_client_exits_immediately_without_reconnect_loop() {
             session_id: 1,
             key_generation: 1,
             conn_seq: 1,
+            expect_catchup: false,
             reconnect_key: hsl_proto::SecretKey32::new([0x11; 32]),
         };
         let wire_ok =

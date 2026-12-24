@@ -87,6 +87,7 @@ mod batch3_regression_tests {
                     key_generation,
                     conn_seq,
                     reconnect_key,
+                    ..
                 } => (session_id, key_generation, conn_seq, reconnect_key),
                 other => panic!("expected AuthAccepted, got {other:?}"),
             };

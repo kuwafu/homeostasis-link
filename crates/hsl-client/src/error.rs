@@ -52,6 +52,9 @@ pub enum ClientError {
     #[error("bootstrap readiness magic not received from remote hsl-server")]
     BootstrapMissingReady,
 
+    #[error("local output error: {0}")]
+    LocalOutput(#[source] std::io::Error),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

@@ -383,6 +383,7 @@ pub async fn handle_authenticated_connection(
         session_id: grant.session_id,
         key_generation: grant.key_generation,
         conn_seq: grant.conn_seq,
+        expect_catchup: false,
         reconnect_key: grant.reconnect_key,
     };
     write_frame_async(&mut send, StreamId::Primary, &accepted.encode()?).await?;
@@ -394,7 +395,7 @@ pub async fn handle_authenticated_connection(
         .sessions
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .mark_detached(session_id, conn_seq);
+        .mark_detached(session_id, grant.key_generation, conn_seq);
     res
 }
 

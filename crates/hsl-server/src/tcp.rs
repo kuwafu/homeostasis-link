@@ -15,31 +15,63 @@ pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Second timeout stage for TLS-over-TCP fallback: version + auth completion (4 s).
 pub const AUTH_WAIT_TIMEOUT: Duration = Duration::from_secs(4);
 
+/// Server-side TCP downlink write timeout so wedged/half-open sockets cannot block forever (10 s).
+pub const TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Server-side TCP uplink idle read timeout to reap half-open connections (30 s).
+pub const TCP_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Linux `TCP_NOTSENT_LOWAT` threshold (~16 KiB) to prevent Stream 2 head-of-line bloat.
 #[cfg(target_os = "linux")]
 pub const TCP_NOTSENT_LOWAT_BYTES: i32 = 16 * 1024;
 
 /// Apply required TCP socket options:
 /// - `TCP_NODELAY` on all platforms
+/// - `SO_KEEPALIVE` (plus Linux probe intervals 15s/5s/3) to detect half-open peers
 /// - `TCP_NOTSENT_LOWAT` (~16 KiB) on Linux server only (Winsock unsupported)
 pub fn configure_tcp_socket(stream: &TcpStream) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
         let fd = stream.as_raw_fd();
-        let val: nix::libc::c_int = TCP_NOTSENT_LOWAT_BYTES;
+        let enable: nix::libc::c_int = 1;
         let rc = unsafe {
             nix::libc::setsockopt(
                 fd,
-                nix::libc::IPPROTO_TCP,
-                nix::libc::TCP_NOTSENT_LOWAT,
-                (&val as *const nix::libc::c_int).cast(),
+                nix::libc::SOL_SOCKET,
+                nix::libc::SO_KEEPALIVE,
+                (&enable as *const nix::libc::c_int).cast(),
                 std::mem::size_of::<nix::libc::c_int>() as nix::libc::socklen_t,
             )
         };
         if rc < 0 {
             return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = stream.as_raw_fd();
+        for (opt, val) in [
+            (nix::libc::TCP_NOTSENT_LOWAT, TCP_NOTSENT_LOWAT_BYTES),
+            (nix::libc::TCP_KEEPIDLE, 15),
+            (nix::libc::TCP_KEEPINTVL, 5),
+            (nix::libc::TCP_KEEPCNT, 3),
+        ] {
+            let v: nix::libc::c_int = val;
+            let rc = unsafe {
+                nix::libc::setsockopt(
+                    fd,
+                    nix::libc::IPPROTO_TCP,
+                    opt,
+                    (&v as *const nix::libc::c_int).cast(),
+                    std::mem::size_of::<nix::libc::c_int>() as nix::libc::socklen_t,
+                )
+            };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
     }
     Ok(())

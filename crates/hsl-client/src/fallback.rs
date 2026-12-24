@@ -400,6 +400,13 @@ where
                 tokio::time::sleep(backoff.next_delay()).await;
             }
             Err(err) => {
+                if matches!(err, ClientError::LocalOutput(_)) {
+                    if let Some(ep) = maybe_quic_ep {
+                        ep.close(0u32.into(), b"local_output_error");
+                        ep.wait_idle().await;
+                    }
+                    break Err(err);
+                }
                 if let ClientError::AuthRejected(reason) = &err
                     && !should_reconnect(*reason)
                 {
@@ -502,7 +509,7 @@ async fn drive_stream<R, W, FWrite, FSize, FKitty>(
     on_kitty: &mut FKitty,
 ) -> Result<StepOutcome, ClientError>
 where
-    R: AsyncRead + Unpin,
+    R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin,
     FWrite: FnMut(&[u8]) -> io::Result<()>,
     FSize: FnMut() -> Option<TerminalSize>,
@@ -510,6 +517,7 @@ where
 {
     // Stage 1: Version negotiation + auth under auth timeout.
     let is_reconnect = creds.is_some();
+    let mut expect_catchup = false;
     let auth_res = tokio::time::timeout(cfg.tcp_auth_timeout, async {
         writer.write_all(&VersionHello::current().encode()).await?;
         writer.flush().await?;
@@ -590,8 +598,10 @@ where
                     session_id,
                     key_generation,
                     conn_seq,
+                    expect_catchup: ec,
                     reconnect_key,
                 } => {
+                    expect_catchup = ec;
                     *creds = Some(ReconnectCredentials {
                         session_id,
                         key_generation,
@@ -620,7 +630,7 @@ where
     let mut client_osc52_guard = Osc52Demux::new();
     let mut osc52_reassembler = Osc52Reassembler::new();
     let mut last_size = get_size();
-    let mut catchup_complete = !is_reconnect;
+    let mut catchup_complete = !(is_reconnect || expect_catchup);
 
     // On initial connect (no catchup phase), reset health timers and send Resize immediately.
     if catchup_complete {
@@ -635,7 +645,21 @@ where
             };
             write_frame_io(&mut writer, StreamId::Primary, &msg.encode()?).await?;
         }
+    } else if expect_catchup {
+        catchup_filter.set_active(true);
     }
+
+    // Dedicated Stream 1 reader task so `read_frame_io` is NEVER dropped mid-frame inside `select!`.
+    let (s1_tx, mut s1_rx) = mpsc::channel::<Result<Option<Frame>, ClientError>>(64);
+    let s1_task = tokio::spawn(async move {
+        loop {
+            let res = read_frame_io(&mut reader).await;
+            let stop = !matches!(res, Ok(Some(_)));
+            if s1_tx.send(res).await.is_err() || stop {
+                break;
+            }
+        }
+    });
 
     // Spawn independent unidirectional Stream 2 reader for QUIC connections.
     // Reads accepted uni-streams serially to preserve strict chunk ordering and clean abort().
@@ -675,7 +699,8 @@ where
         };
 
         tokio::select! {
-            frame_res = read_frame_io(&mut reader) => {
+            maybe_s1 = s1_rx.recv() => {
+                let frame_res = maybe_s1.unwrap_or(Ok(None));
                 match frame_res {
                     Ok(Some(frame)) if frame.stream == StreamId::Primary => {
                         last_traffic = Instant::now();
@@ -697,7 +722,7 @@ where
                                 let filtered = catchup_filter.filter(&guarded.passthrough);
                                 let clean = sanitize_control_chars(&filtered);
                                 if let Some(chunk) = batcher.push(&clean, Instant::now()) {
-                                    write_out(&chunk)?;
+                                    write_out(&chunk).map_err(ClientError::LocalOutput)?;
                                 }
                             }
                             Stream1Message::OutputGap { next_seq, dropped_bytes, is_catchup, .. } => {
@@ -711,7 +736,7 @@ where
                                 catchup_filter.reset();
                                 batcher.reset();
                                 // Emit synthetic CAN/ST/SGR0 reset locally without advancing `last_received_seq`.
-                                write_out(GAP_RECOVERY_SEQ)?;
+                                write_out(GAP_RECOVERY_SEQ).map_err(ClientError::LocalOutput)?;
                                 if is_catchup && !catchup_filter.is_active() {
                                     catchup_filter.set_active(true);
                                 }
@@ -724,7 +749,7 @@ where
                                 if !rem.is_empty() {
                                     let clean_rem = sanitize_control_chars(&rem);
                                     if let Some(chunk) = batcher.push(&clean_rem, Instant::now()) {
-                                        write_out(&chunk)?;
+                                        write_out(&chunk).map_err(ClientError::LocalOutput)?;
                                     }
                                 }
                                 // Strict order step 3: ONLY AFTER CatchupEnd do we mark the
@@ -757,13 +782,13 @@ where
                             }
                             Stream1Message::SessionExited { exit_code, .. } => {
                                 if let Some(rest) = batcher.flush_all(Instant::now()) {
-                                    write_out(&rest)?;
+                                    write_out(&rest).map_err(ClientError::LocalOutput)?;
                                 }
                                 break Ok(StepOutcome::Exited(exit_code));
                             }
                             Stream1Message::Disconnect { reason, .. } => {
                                 if let Some(rest) = batcher.flush_all(Instant::now()) {
-                                    write_out(&rest)?;
+                                    write_out(&rest).map_err(ClientError::LocalOutput)?;
                                 }
                                 break Ok(StepOutcome::Disconnected(reason));
                             }
@@ -777,7 +802,7 @@ where
                     Ok(Some(_)) => {}
                     Ok(None) => {
                         if let Some(rest) = batcher.flush_all(Instant::now()) {
-                            write_out(&rest)?;
+                            write_out(&rest).map_err(ClientError::LocalOutput)?;
                         }
                         break Ok(StepOutcome::Disconnected(DisconnectReason::NetworkTimeout));
                     }
@@ -803,7 +828,7 @@ where
             }
             () = flush_sleep => {
                 if let Some(chunk) = batcher.flush_if_due(Instant::now()) {
-                    write_out(&chunk)?;
+                    write_out(&chunk).map_err(ClientError::LocalOutput)?;
                 }
             }
             maybe_input = input_rx.recv() => {
@@ -898,6 +923,7 @@ where
         }
     };
 
+    s1_task.abort();
     if let Some(task) = s2_task {
         task.abort();
     }
