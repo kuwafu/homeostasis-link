@@ -257,6 +257,42 @@ mod unix_phase4_tests {
     }
 
     #[test]
+    fn osc52_queue_full_reserves_slot_for_guaranteed_abort() {
+        use hsl_proto::{OSC52_CHUNK_MAX_BYTES, Osc52AbortReason, Osc52Event};
+        use hsl_server::relay::dispatch_osc52_event;
+        use std::sync::atomic::AtomicU64;
+
+        // Capacity 2: chunk 1 fills 1 slot; before chunk 2, capacity() == 1 triggers reserved abort.
+        let (tx, mut rx) = mpsc::channel(2);
+        let sink = Mutex::new(Some(tx));
+        let tid_counter = AtomicU64::new(42);
+        let payload = vec![b'A'; OSC52_CHUNK_MAX_BYTES * 4];
+
+        dispatch_osc52_event(Osc52Event::Write { payload }, &sink, &tid_counter);
+
+        let first = rx.try_recv().expect("first chunk must be enqueued");
+        assert!(matches!(
+            first,
+            Stream2Message::Osc52Chunk {
+                transfer_id: 42,
+                offset: 0,
+                ..
+            }
+        ));
+        let second = rx
+            .try_recv()
+            .expect("reserved slot MUST carry Osc52Abort notification");
+        assert_eq!(
+            second,
+            Stream2Message::Osc52Abort {
+                transfer_id: 42,
+                reason: Osc52AbortReason::SizeLimitExceeded,
+            }
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn tcp_priority_queue_and_chunking_helper() {
         let chunks = chunk_osc52_write(99, &vec![b'A'; 40 * 1024]);
         assert_eq!(chunks.len(), 3);

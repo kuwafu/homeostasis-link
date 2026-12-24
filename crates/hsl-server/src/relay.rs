@@ -177,7 +177,11 @@ pub fn chunk_osc52_write(transfer_id: u64, payload: &[u8]) -> Vec<Stream2Message
     chunks
 }
 
-fn dispatch_osc52_event(
+/// Dispatch one [`Osc52Event`] onto the Stream 2 channel without blocking the PTY reader.
+///
+/// Reserves the final slot (`capacity() <= 1`) so an `Osc52Abort` notification is guaranteed
+/// to be enqueued when the bounded Stream 2 queue reaches capacity.
+pub fn dispatch_osc52_event(
     event: Osc52Event,
     sink: &Mutex<Option<mpsc::Sender<Stream2Message>>>,
     tid_counter: &AtomicU64,
@@ -190,7 +194,7 @@ fn dispatch_osc52_event(
             if let Some(tx) = guard.as_ref() {
                 let tid = tid_counter.fetch_add(1, Ordering::Relaxed);
                 for msg in chunk_osc52_write(tid, &payload) {
-                    if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(msg) {
+                    if tx.capacity() <= 1 {
                         eprintln!(
                             "hsl-server: warning: Stream 2 queue full; aborting OSC 52 transfer {tid}"
                         );
@@ -198,6 +202,12 @@ fn dispatch_osc52_event(
                             transfer_id: tid,
                             reason: Osc52AbortReason::SizeLimitExceeded,
                         });
+                        break;
+                    }
+                    if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(msg) {
+                        eprintln!(
+                            "hsl-server: warning: Stream 2 queue full; aborting OSC 52 transfer {tid}"
+                        );
                         break;
                     }
                 }
