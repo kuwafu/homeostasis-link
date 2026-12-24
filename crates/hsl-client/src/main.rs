@@ -281,6 +281,12 @@ async fn run_interactive(kind: SessionKind) -> ! {
     guard.restore_and_disable_vt();
     match result {
         Ok(code) => std::process::exit(code),
+        Err(hsl_client::ClientError::AuthRejected(hsl_proto::DisconnectReason::NetworkTimeout)) => {
+            eprintln!(
+                "hsl: connection lost (dead timeout confirmed; unsent input discarded). Re-run `hsl <host>` or `hsl <host> --attach <ID>` to reconnect."
+            );
+            std::process::exit(1);
+        }
         Err(err) => {
             eprintln!("hsl: {err}");
             std::process::exit(1);

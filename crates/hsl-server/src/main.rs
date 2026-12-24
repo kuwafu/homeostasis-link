@@ -15,9 +15,10 @@ enum CommandMode {
         foreground: bool,
         retry_bind: bool,
     },
-    /// SSH bootstrap bridge (`hsl-server --bootstrap [--listen <ADDR>]`).
+    /// SSH bootstrap bridge (`hsl-server --bootstrap [--listen <ADDR>] [--retry-bind]`).
     Bootstrap {
         listen: SocketAddr,
+        retry_bind: bool,
     },
     /// Local admin CLI via `daemon.sock`.
     List,
@@ -110,6 +111,7 @@ fn parse_args() -> Result<CommandMode, String> {
     } else if is_bootstrap {
         Ok(CommandMode::Bootstrap {
             listen: parse_addr(listen_raw)?,
+            retry_bind,
         })
     } else if list {
         Ok(CommandMode::List)
@@ -173,9 +175,9 @@ fn dispatch(mode: CommandMode) -> Result<(), hsl_server::ServerError> {
                 .build()?;
             rt.block_on(run_daemon(paths, lock, listen, retry_bind))
         }
-        CommandMode::Bootstrap { listen } => {
+        CommandMode::Bootstrap { listen, retry_bind } => {
             let paths = StatePaths::default_user()?;
-            run_bootstrap(&paths, listen)
+            run_bootstrap(&paths, listen, retry_bind)
         }
         CommandMode::List => {
             let paths = StatePaths::default_user()?;
@@ -226,8 +228,14 @@ fn dispatch(mode: CommandMode) -> Result<(), hsl_server::ServerError> {
                     force,
                 },
             )? {
-                IpcResponse::TokenIssued { addr, pin_hex, .. } => {
-                    println!("ready {addr} {pin_hex}");
+                IpcResponse::TokenIssued {
+                    addr,
+                    pin_hex,
+                    token,
+                    ..
+                } => {
+                    let token_hex = hsl_server::daemon::format_token_hex(&token);
+                    println!("ready {addr} {pin_hex} {}", token_hex.as_str());
                     Ok(())
                 }
                 IpcResponse::Error { message } => {

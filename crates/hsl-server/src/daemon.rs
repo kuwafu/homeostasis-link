@@ -421,6 +421,7 @@ pub fn prepare_detached_daemon(paths: &StatePaths) -> Result<DaemonLock, ServerE
 pub fn ensure_daemon_running(
     paths: &StatePaths,
     listen_addr: SocketAddr,
+    retry_bind: bool,
 ) -> Result<(), ServerError> {
     if let Ok(resp) = send_ipc_request(&paths.sock_path, &IpcRequest::Ping) {
         return check_ipc_version(&resp);
@@ -430,8 +431,11 @@ pub fn ensure_daemon_running(
     let mut cmd = Command::new(exe);
     cmd.arg("daemon")
         .arg("--listen")
-        .arg(listen_addr.to_string())
-        .stdin(Stdio::null())
+        .arg(listen_addr.to_string());
+    if retry_bind {
+        cmd.arg("--retry-bind");
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     // Spawn detached so parent SSH session never hangs waiting on inherited pipes.
@@ -443,9 +447,13 @@ pub fn ensure_daemon_running(
             return check_ipc_version(&resp);
         }
         if Instant::now() >= deadline {
-            return Err(ServerError::InvalidState(
-                "timed out waiting for hsl-server daemon to start",
-            ));
+            return Err(ServerError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "timed out waiting for hsl-server daemon to start (check {})",
+                    paths.log_path.display()
+                ),
+            )));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -472,8 +480,12 @@ fn check_ipc_version(resp: &IpcResponse) -> Result<(), ServerError> {
 /// 2. Emit `HSL_READY_V1` magic line on stdout
 /// 3. Read one command line from stdin (`NEW`, `ATTACH <id> [FORCE]`, `LIST`, `KILL <id>`, `SHUTDOWN`)
 /// 4. Reply without passing any secrets via argv or logs.
-pub fn run_bootstrap(paths: &StatePaths, listen_addr: SocketAddr) -> Result<(), ServerError> {
-    ensure_daemon_running(paths, listen_addr)?;
+pub fn run_bootstrap(
+    paths: &StatePaths,
+    listen_addr: SocketAddr,
+    retry_bind: bool,
+) -> Result<(), ServerError> {
+    ensure_daemon_running(paths, listen_addr, retry_bind)?;
 
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{BOOTSTRAP_READY_MAGIC}")?;
@@ -547,6 +559,15 @@ pub fn run_bootstrap(paths: &StatePaths, listen_addr: SocketAddr) -> Result<(), 
     Ok(())
 }
 
+/// Format a secret token as lowercase hex inside a [`Zeroizing`] buffer.
+pub fn format_token_hex(token: &hsl_proto::SecretBytes) -> Zeroizing<String> {
+    let mut token_hex = Zeroizing::new(String::with_capacity(token.expose().len() * 2));
+    for b in token.expose() {
+        token_hex.push_str(&format!("{b:02x}"));
+    }
+    token_hex
+}
+
 fn emit_token_response<W: Write>(
     out: &mut W,
     paths: &StatePaths,
@@ -564,10 +585,7 @@ fn emit_token_response<W: Write>(
             token,
             ..
         } => {
-            let mut token_hex = Zeroizing::new(String::with_capacity(token.expose().len() * 2));
-            for b in token.expose() {
-                token_hex.push_str(&format!("{b:02x}"));
-            }
+            let token_hex = format_token_hex(&token);
             writeln!(out, "OK {addr} {pin_hex} {}", token_hex.as_str())?;
         }
         IpcResponse::Error { message } => writeln!(out, "ERR {message}")?,

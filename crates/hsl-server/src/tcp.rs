@@ -62,16 +62,27 @@ impl LowatProbe {
         })
     }
 
-    /// Returns `true` when kernel unsent bytes are below `TCP_NOTSENT_LOWAT` (~16 KiB).
+    /// Returns `true` when unsent queued bytes (`tcpi_notsent_bytes`, excluding in-flight RTT data)
+    /// are below `TCP_NOTSENT_LOWAT` (~16 KiB).
     pub fn is_lowat_ready(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
         {
             use std::os::fd::AsRawFd;
-            let mut outq: nix::libc::c_int = 0;
-            let rc =
-                unsafe { nix::libc::ioctl(self.tcp.as_raw_fd(), nix::libc::TIOCOUTQ, &mut outq) };
-            if rc == 0 {
-                return outq < TCP_NOTSENT_LOWAT_BYTES;
+            let mut info: nix::libc::tcp_info = unsafe { std::mem::zeroed() };
+            let mut len = std::mem::size_of::<nix::libc::tcp_info>() as nix::libc::socklen_t;
+            let rc = unsafe {
+                nix::libc::getsockopt(
+                    self.tcp.as_raw_fd(),
+                    nix::libc::IPPROTO_TCP,
+                    nix::libc::TCP_INFO,
+                    (&mut info as *mut nix::libc::tcp_info).cast(),
+                    &mut len,
+                )
+            };
+            let needed = std::mem::offset_of!(nix::libc::tcp_info, tcpi_notsent_bytes)
+                + std::mem::size_of::<u32>();
+            if rc == 0 && (len as usize) >= needed {
+                return info.tcpi_notsent_bytes < TCP_NOTSENT_LOWAT_BYTES as u32;
             }
         }
         true

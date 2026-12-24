@@ -78,8 +78,13 @@ pub fn encode_base64(input: &[u8]) -> Vec<u8> {
 
 /// Convert UTF-8 bytes into UTF-16LE code units terminated by a single NUL (`0x0000`)
 /// suitable for Win32 `CF_UNICODETEXT`.
+///
+/// Rejects embedded NUL (`\0`) bytes so Win32 `CF_UNICODETEXT` never silently truncates text.
 pub fn utf8_to_utf16_nul(bytes: &[u8]) -> Result<Vec<u16>, ProtoError> {
     let text = std::str::from_utf8(bytes).map_err(|_| ProtoError::InvalidUtf8)?;
+    if text.contains('\0') {
+        return Err(ProtoError::EmbeddedNul);
+    }
     let mut units: Vec<u16> = text.encode_utf16().collect();
     units.push(0);
     Ok(units)

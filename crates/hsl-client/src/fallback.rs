@@ -4,9 +4,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hsl_proto::{
-    CertPin, DisconnectReason, FRAME_HEADER_LEN, Frame, MAX_FRAME_PAYLOAD_LEN, Osc52Demux,
-    Osc52Event, PROTOCOL_VERSION, SecretBytes, SecretKey32, Stream1Message, Stream2Message,
-    StreamId, VersionAck, VersionHello, build_pinned_client_config, encode_frame, sign_challenge,
+    CertPin, DEFAULT_OSC52_TIMEOUT, DisconnectReason, FRAME_HEADER_LEN, Frame,
+    MAX_FRAME_PAYLOAD_LEN, Osc52Demux, Osc52Event, PROTOCOL_VERSION, SecretBytes, SecretKey32,
+    Stream1Message, Stream2Message, StreamId, VersionAck, VersionHello, build_pinned_client_config,
+    encode_frame, sign_challenge,
 };
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -15,7 +16,7 @@ use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 
 use crate::batch::OutputBatcher;
-use crate::catchup::CatchupQueryFilter;
+use crate::catchup::{CatchupQueryFilter, sanitize_control_chars};
 use crate::clipboard::{Osc52Reassembler, write_clipboard_text};
 use crate::error::ClientError;
 use crate::escape::{EscapeFilter, EscapeOutcome};
@@ -457,6 +458,25 @@ fn handle_stream2_frame(frame: Frame, osc52_reassembler: &mut Osc52Reassembler) 
     }
 }
 
+fn warn_client_osc52_event(ev: Osc52Event) {
+    match ev {
+        Osc52Event::ReadBlocked => {
+            eprintln!("hsl: warning: blocked OSC 52 Read(?) on Stream 1");
+        }
+        Osc52Event::Write { .. } => {
+            eprintln!("hsl: warning: dropped unexpected OSC 52 Write on Stream 1");
+        }
+        Osc52Event::WriteOverflow { max_bytes } => {
+            eprintln!(
+                "hsl: warning: dropped oversized OSC 52 Write on Stream 1 (limit {max_bytes} bytes)"
+            );
+        }
+        Osc52Event::TruncatedWarning => {
+            eprintln!("hsl: warning: dropped unterminated OSC 52 sequence on Stream 1");
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive_stream<R, W, FWrite, FSize, FKitty>(
     mut reader: R,
@@ -667,25 +687,30 @@ where
                                     *last_received_seq = end_seq;
                                 }
                                 // Client-side second line of defense: strip any OSC 52 Read(?)
-                                // (raw or tmux-DCS-wrapped) and never pass raw OSC 52 to terminal.
+                                // (raw, C1, tmux, or screen DCS) and never pass raw OSC 52 to terminal.
                                 let guarded = client_osc52_guard.feed(&data, Instant::now());
                                 for ev in guarded.events {
-                                    if matches!(ev, Osc52Event::ReadBlocked) {
-                                        eprintln!("hsl: warning: blocked OSC 52 Read(?) on Stream 1");
-                                    }
+                                    warn_client_osc52_event(ev);
                                 }
                                 if is_catchup && !catchup_filter.is_active() {
                                     catchup_filter.set_active(true);
                                 }
                                 let filtered = catchup_filter.filter(&guarded.passthrough);
-                                if let Some(chunk) = batcher.push(&filtered, Instant::now()) {
+                                let clean = sanitize_control_chars(&filtered);
+                                if let Some(chunk) = batcher.push(&clean, Instant::now()) {
                                     write_out(&chunk)?;
                                 }
                             }
-                            Stream1Message::OutputGap { next_seq, is_catchup, .. } => {
+                            Stream1Message::OutputGap { next_seq, dropped_bytes, is_catchup, .. } => {
                                 if next_seq > *last_received_seq {
                                     *last_received_seq = next_seq;
                                 }
+                                eprintln!(
+                                    "hsl: warning: output gap detected ({dropped_bytes} bytes dropped); resetting parser state"
+                                );
+                                client_osc52_guard.reset();
+                                catchup_filter.reset();
+                                batcher.reset();
                                 if is_catchup && !catchup_filter.is_active() {
                                     catchup_filter.set_active(true);
                                 }
@@ -838,6 +863,9 @@ where
             }
             _ = health_tick.tick() => {
                 let now = Instant::now();
+                if let Some(ev) = client_osc52_guard.flush_if_timed_out(now, DEFAULT_OSC52_TIMEOUT) {
+                    warn_client_osc52_event(ev);
+                }
                 if sleep_detector.check_wake(now, std::time::SystemTime::now()) {
                     // System woke from sleep: force immediate reconnect probe.
                     break Ok(StepOutcome::Disconnected(DisconnectReason::NetworkTimeout));

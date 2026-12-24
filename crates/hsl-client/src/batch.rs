@@ -107,6 +107,12 @@ impl OutputBatcher {
         self.last_flush.map(|prev| prev + self.window)
     }
 
+    /// Discard any partial trailing bytes and reset window timer (used on `OutputGap`).
+    pub fn reset(&mut self) {
+        self.buf.clear();
+        self.last_flush = None;
+    }
+
     pub fn buffered_len(&self) -> usize {
         self.buf.len()
     }

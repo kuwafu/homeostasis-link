@@ -803,7 +803,8 @@ where
     };
 
     // Stage 2 (strict order): IS_CATCHUP delta resend + CatchupEnd BEFORE any TIOCSWINSZ.
-    // Starts from client-reported `last_received_seq` so bytes in flight during drop are never lost.
+    // Starts from client-reported `last_received_seq` (clamped safely to `target_head`)
+    // so bytes in flight during drop are never lost and abnormal values never underflow.
     // Because Osc52Demux runs BEFORE OutputRingBuffer, catchup contains zero OSC 52 bytes.
     if is_reconnect {
         while cursor < target_head {
@@ -814,7 +815,7 @@ where
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 rb.read_from(
                     cursor,
-                    MAX_PTY_CHUNK_BYTES.min((target_head - cursor) as usize),
+                    MAX_PTY_CHUNK_BYTES.min(target_head.saturating_sub(cursor) as usize),
                 )
             };
             match chunk {

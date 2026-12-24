@@ -33,6 +33,25 @@ impl Default for TerminalSize {
     }
 }
 
+/// Convert a Win32 `srWindow` rectangle (`left`, `top`, `right`, `bottom`) into a
+/// terminal grid size, returning `None` when the window is zero-sized (e.g. minimized).
+pub fn terminal_size_from_window(
+    left: i16,
+    top: i16,
+    right: i16,
+    bottom: i16,
+) -> Option<TerminalSize> {
+    let width = right.checked_sub(left).and_then(|d| d.checked_add(1))?;
+    let height = bottom.checked_sub(top).and_then(|d| d.checked_add(1))?;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some(TerminalSize {
+        cols: width as u16,
+        rows: height as u16,
+    })
+}
+
 #[cfg(windows)]
 mod platform {
     use std::io::{self, Write};
@@ -195,9 +214,12 @@ mod platform {
                 if GetConsoleScreenBufferInfo(h_out, &mut info) == 0 {
                     return None;
                 }
-                let cols = (info.srWindow.Right - info.srWindow.Left + 1).max(1) as u16;
-                let rows = (info.srWindow.Bottom - info.srWindow.Top + 1).max(1) as u16;
-                Some(TerminalSize { cols, rows })
+                super::terminal_size_from_window(
+                    info.srWindow.Left,
+                    info.srWindow.Top,
+                    info.srWindow.Right,
+                    info.srWindow.Bottom,
+                )
             }
         }
 

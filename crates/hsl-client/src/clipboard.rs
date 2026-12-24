@@ -28,6 +28,7 @@ pub enum ClipboardError {
     },
     InvalidBase64,
     InvalidUtf8,
+    EmbeddedNul,
     DecodedTooLarge {
         len: usize,
         max: usize,
@@ -59,6 +60,9 @@ impl std::fmt::Display for ClipboardError {
             }
             Self::InvalidBase64 => f.write_str("OSC 52 Base64 decoding failed"),
             Self::InvalidUtf8 => f.write_str("OSC 52 decoded payload is not valid UTF-8"),
+            Self::EmbeddedNul => {
+                f.write_str("OSC 52 payload contains embedded NUL; refusing silent truncation")
+            }
             Self::DecodedTooLarge { len, max } => {
                 write!(f, "OSC 52 decoded payload {len} bytes exceeds limit {max}")
             }
@@ -207,7 +211,10 @@ impl Osc52Reassembler {
 
 /// Convert UTF-8 text into `CF_UNICODETEXT`-ready UTF-16LE + NUL code units.
 pub fn text_to_cf_unicodetext(text: &str) -> Result<Vec<u16>, ClipboardError> {
-    utf8_to_utf16_nul(text.as_bytes()).map_err(|_| ClipboardError::InvalidUtf8)
+    utf8_to_utf16_nul(text.as_bytes()).map_err(|err| match err {
+        hsl_proto::ProtoError::EmbeddedNul => ClipboardError::EmbeddedNul,
+        _ => ClipboardError::InvalidUtf8,
+    })
 }
 
 /// Write UTF-8 text directly to the Windows clipboard as `CF_UNICODETEXT` (UTF-16LE + NUL)

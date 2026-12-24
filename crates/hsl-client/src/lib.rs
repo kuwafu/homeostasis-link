@@ -13,7 +13,7 @@ pub mod ssh;
 pub mod terminal;
 
 pub use batch::{BATCH_WINDOW, MAX_BATCH_BYTES, OutputBatcher, utf8_complete_prefix_len};
-pub use catchup::CatchupQueryFilter;
+pub use catchup::{CatchupQueryFilter, sanitize_control_chars};
 pub use clipboard::{
     ClipboardError, Osc52Reassembler, text_to_cf_unicodetext, write_clipboard_text,
 };
@@ -32,7 +32,10 @@ pub use health::{
 pub use quic::{parse_pin_hex, run_authenticated_quic_session, run_quic_session};
 pub use roaming::{bind_ephemeral_udp, rebind_quic_endpoint, suppress_udp_connreset};
 pub use ssh::{
-    BOOTSTRAP_READY_MAGIC, ResolvedSshHost, check_ssh_config_no_bom, parse_secret_hex,
-    parse_ssh_g_output, skip_noise_until_magic, version_mismatch_guidance,
+    BOOTSTRAP_READY_MAGIC, BOOTSTRAP_READY_TIMEOUT, MAX_SSH_STDERR_BYTES, ResolvedSshHost,
+    check_ssh_config_no_bom, drain_pipe_bounded, parse_secret_hex, parse_ssh_g_output,
+    skip_noise_until_magic, version_mismatch_guidance,
 };
-pub use terminal::{TerminalSize, VT_DISABLE_SEQ, VT_KITTY_POP_SEQ, build_vt_disable_seq};
+pub use terminal::{
+    TerminalSize, VT_DISABLE_SEQ, VT_KITTY_POP_SEQ, build_vt_disable_seq, terminal_size_from_window,
+};

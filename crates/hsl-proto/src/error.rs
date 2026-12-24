@@ -45,6 +45,9 @@ pub enum ProtoError {
     #[error("invalid UTF-8 string in message field")]
     InvalidUtf8,
 
+    #[error("payload contains embedded NUL byte; refusing silent clipboard truncation")]
+    EmbeddedNul,
+
     #[error("invalid RFC 4648 Base64 payload")]
     InvalidBase64,
 
