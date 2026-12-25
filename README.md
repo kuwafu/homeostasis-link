@@ -1,6 +1,16 @@
-# Homeostasis Link (`hsl`)
+# hsl (Homeostasis Link)
 
-Homeostasis Link (`hsl`) は、Rust で開発中のリモートシェルです。Windows ネイティブ単体バイナリ（`hsl.exe`）から Linux 常駐デーモン（`hsl-server`）へ接続し、低遅延・切断耐性・ターミナル本来の操作感（スクロールバック / 検索 / 選択コピー）を両立することを目指しています。
+SSH は切断や IP 変更に弱く、Mosh はターミナル側のスクロールバックや大容量クリップボード転送を損ない、Eternal Terminal (ET) は TCP 固定で OSC 52 と描画が同一ストリームに混ざります。  
+**hsl (Homeostasis Link)** は、これらを同時に解決することを目指して Rust で開発しているリモートシェルです。Windows ネイティブ単体バイナリ（`hsl.exe`）から Linux 常駐デーモン（`hsl-server`）へ接続し、低遅延・切断耐性・ターミナル本来の操作感を両立します。
+
+| 比較軸 | SSH | Mosh | Eternal Terminal (ET) | `hsl` (Homeostasis Link) |
+|---|---|---|---|---|
+| 切断耐性・IP モビリティ | なし（TCP 切断で終了） | 〇（UDP / SSP） | 〇（TCP 再接続） | 〇（QUIC Connection ID / `rebind()` + HMAC 再接続） |
+| ネイティブスクロールバック / 検索 | 〇 | △（独自画面同期により制約あり） | 〇 | 〇（Win32 VT Raw 直結） |
+| 大容量 OSC 52 | 端末依存（同一 TCP 上） | 非対応または制約あり | 同一ストリーム（分離なし） | 〇（Stream 2 分離・上限 8 MiB / 16 KiB 分割・`Read(?)` 二重遮断） |
+| UDP 遮断時の自動退避 | TCP のみ | なし（UDP 必須） | TCP のみ | 〇（2.5 秒無応答 / 途絶で TLS 1.3 over TCP へ直列切替） |
+| Windows ネイティブ体験 | `ssh.exe` 同梱 | WSL / Cygwin 等が一般的 | WSL 等が一般的 | 〇（`hsl.exe` 単体・`CP_UTF8` 保存/復元・`CF_UNICODETEXT` 直書込） |
+| テレメトリ / 既定待受 | なし / sshd 設定依存 | なし / UDP 高ポート範囲 | なし / TCP 2022 等 | テレメトリ完全ゼロ / 既定 `127.0.0.1:49222` |
 
 > **ステータス**: 初期開発版（`0.1.0`）。基本プロトコル・デーモン管理・再接続・TLS-TCP フォールバック・大容量 OSC 52 転送は実装および自動テスト（＋ Windows MSVC CI ビルド/テスト）済みですが、実機での長期運用・細部検証は継続中です。
 
@@ -38,9 +48,16 @@ Homeostasis Link (`hsl`) は、Rust で開発中のリモートシェルです�
 
 ### 1. Linux サーバー側（`hsl-server`）
 
-Rust（`edition = "2024"` 対応版）でビルドし、パスの通った場所へ配置します（`hsl` が SSH 経由で `hsl-server --bootstrap` を呼び出します）。
+[GitHub Releases](https://github.com/kuwafu/homeostasis-link/releases/latest) から `hsl-server-linux-x86_64` を取得するか、Rust（`edition = "2024"` 対応版）でビルドして `PATH` の通った場所へ配置します（`hsl` が SSH 経由で `hsl-server --bootstrap` を呼び出します）。
 
 ```bash
+# Release バイナリを使う場合
+curl -fL https://github.com/kuwafu/homeostasis-link/releases/latest/download/hsl-server-linux-x86_64 -o ~/.local/bin/hsl-server
+chmod 0755 ~/.local/bin/hsl-server
+```
+
+```bash
+# ソースからビルドする場合
 cargo build --release -p hsl-server
 install -m 0755 target/release/hsl-server ~/.local/bin/hsl-server
 ```
@@ -65,10 +82,19 @@ hsl-server daemon --listen 0.0.0.0:49222
 
 ### 2. Windows クライアント側（`hsl.exe`）
 
-GitHub Actions（`Windows Build` ワークフロー）のアーティファクト `hsl-windows-x86_64-msvc`、または Windows MSVC 環境でのビルドで `hsl.exe` を取得し、`PATH` の通ったフォルダへ配置します。
+[GitHub Releases](https://github.com/kuwafu/homeostasis-link/releases/latest) から `hsl-windows-x86_64.exe` を取得し、`hsl.exe` として `PATH` の通ったフォルダへ配置します（必要なら同リリースの `SHA256SUMS.txt` で検証できます）。
 
 ```powershell
-# Windows 上で直接ビルドする場合
+# GitHub Releases から直接ダウンロードする例
+New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\hsl\bin" | Out-Null
+Invoke-WebRequest `
+  -Uri "https://github.com/kuwafu/homeostasis-link/releases/latest/download/hsl-windows-x86_64.exe" `
+  -OutFile "$env:LOCALAPPDATA\hsl\bin\hsl.exe"
+```
+
+ソースから Windows MSVC 環境で直接ビルドすることもできます。
+
+```powershell
 cargo build --release -p hsl-client
 # 出力先: target\release\hsl.exe
 ```
@@ -97,7 +123,7 @@ hsl <host> --attach <SESSION_ID> --force
 - `hsl <host> [--attach <ID>] [--force|-d]`
 - `hsl <host> --list`
 - `hsl <host> --kill <ID>`
-- `hsl --addr <ADDR:PORT> --pin <SHA256_HEX>`（SSH/認証なしの手動接続モード）
+- `hsl --addr <ADDR:PORT> --pin <SHA256_HEX>`（SSH / 認証なしの手動接続モード）
 
 ### `hsl-server`（サーバー）
 
@@ -123,7 +149,7 @@ hsl <host> --attach <SESSION_ID> --force
 
 ### デーモンの再起動と `daemon.lock`
 
-1 ユーザー 1 常駐デーモンのため、実行中は `~/.local/state/hsl/daemon.lock` の `flock(LOCK_EX)` で多重起動を防止します。待受アドレスやバイナリを切り替える際は、先に停止してから再起動してください。
+1 ユーザー 1 常駐デーモンのため、実行中は `~/.local/state/hsl/daemon.lock` の `flock(LOCK_EX)` で多重起動を防止します。待受アドレスやバイナリを切り替える際は、先に停止してから再起動してください（終了処理で短時間フラッシュ・PTY 回収を行うため、直後の起動がロック待ちで失敗した場合は少し置いて再実行してください）。
 
 ```bash
 hsl-server --shutdown
@@ -145,7 +171,8 @@ hsl-server daemon --listen <INTERFACE_IP>:49222
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo tree -i ring   # 空であること
+# 出力が空であることを確認
+cargo tree -i ring
 ```
 
 ## ライセンス
