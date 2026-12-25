@@ -471,4 +471,43 @@ mod final_audit_regression_tests {
         drop(c17r);
         let _ = tokio::time::timeout(Duration::from_secs(2), srv17).await;
     }
+
+    #[test]
+    fn bootstrap_addr_rewrites_unspecified_using_ssh_connection() {
+        use hsl_server::daemon::resolve_bootstrap_addr;
+
+        // IPv4 unspecified uses 3rd field of SSH_CONNECTION.
+        assert_eq!(
+            resolve_bootstrap_addr("0.0.0.0:49222", Some("100.64.0.1 55555 100.64.0.2 22")),
+            "100.64.0.2:49222"
+        );
+        // IPv4-mapped IPv6 in SSH_CONNECTION is canonicalized for 0.0.0.0.
+        assert_eq!(
+            resolve_bootstrap_addr(
+                "0.0.0.0:49222",
+                Some("::ffff:100.64.0.1 55555 ::ffff:100.64.0.2 22")
+            ),
+            "100.64.0.2:49222"
+        );
+        // Pure IPv6 server IP is NOT forced onto an IPv4-only 0.0.0.0 listener.
+        assert_eq!(
+            resolve_bootstrap_addr("0.0.0.0:49222", Some("fd7a::1 55555 fd7a::2 22")),
+            "0.0.0.0:49222"
+        );
+        // IPv6 unspecified accepts IPv6 or IPv4 server IP.
+        assert_eq!(
+            resolve_bootstrap_addr("[::]:49222", Some("fd7a::1 55555 fd7a::2 22")),
+            "[fd7a::2]:49222"
+        );
+        // Explicit listen IP is never overwritten.
+        assert_eq!(
+            resolve_bootstrap_addr("100.64.0.99:49222", Some("100.64.0.1 55555 100.64.0.2 22")),
+            "100.64.0.99:49222"
+        );
+        // Missing SSH_CONNECTION leaves unspecified intact for client fallback.
+        assert_eq!(
+            resolve_bootstrap_addr("0.0.0.0:49222", None),
+            "0.0.0.0:49222"
+        );
+    }
 }

@@ -3,7 +3,9 @@ use std::net::SocketAddr;
 
 use hsl_client::fallback::{FallbackConfig, run_resilient_session};
 use hsl_client::quic::{parse_pin_hex, run_quic_session};
-use hsl_client::ssh::{parse_secret_hex, run_ssh_bootstrap};
+use hsl_client::ssh::{
+    parse_secret_hex, resolve_connect_addr, run_ssh_bootstrap, run_ssh_bootstrap_with_host,
+};
 use hsl_client::terminal::TerminalGuard;
 use tokio::sync::mpsc;
 
@@ -164,8 +166,8 @@ async fn main() {
                 (Some(id), false) => format!("ATTACH {id}"),
                 (Some(id), true) => format!("ATTACH {id} FORCE"),
             };
-            let lines = match run_ssh_bootstrap(&host, &req) {
-                Ok(l) => l,
+            let (resolved, lines) = match run_ssh_bootstrap_with_host(&host, &req) {
+                Ok(pair) => pair,
                 Err(err) => {
                     eprintln!("hsl: {err}");
                     std::process::exit(1);
@@ -187,10 +189,17 @@ async fn main() {
                 }
                 std::process::exit(1);
             }
-            let addr = match parts[1].parse::<SocketAddr>() {
+            let raw_addr = match parts[1].parse::<SocketAddr>() {
                 Ok(a) => a,
                 Err(err) => {
                     eprintln!("hsl: invalid server addr from bootstrap: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let addr = match resolve_connect_addr(raw_addr, &host, &resolved) {
+                Ok(a) => a,
+                Err(err) => {
+                    eprintln!("hsl: {err}");
                     std::process::exit(1);
                 }
             };

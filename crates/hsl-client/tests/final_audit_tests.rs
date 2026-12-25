@@ -357,3 +357,88 @@ async fn local_write_out_broken_pipe_exits_immediately_without_reconnecting() {
     assert_eq!(accepts.load(Ordering::SeqCst), 1);
     srv.await.unwrap();
 }
+
+#[tokio::test]
+async fn unspecified_and_remote_loopback_addrs_are_resolved_or_rejected() {
+    use hsl_client::fallback::{connect_serial_fallback, connect_tcp_tls_fallback};
+    use hsl_client::ssh::{ResolvedSshHost, resolve_connect_addr};
+    use std::net::SocketAddr;
+
+    let resolved_v4 = ResolvedSshHost {
+        hostname: Some("100.64.0.42".to_string()),
+        ..ResolvedSshHost::default()
+    };
+    let resolved_v6 = ResolvedSshHost {
+        hostname: Some("fd7a::42".to_string()),
+        ..ResolvedSshHost::default()
+    };
+
+    // Unspecified IPv4/IPv6 replaced with SSH hostname IP.
+    let unspec_v4: SocketAddr = "0.0.0.0:49222".parse().unwrap();
+    assert_eq!(
+        resolve_connect_addr(unspec_v4, "fedora", &resolved_v4).unwrap(),
+        "100.64.0.42:49222".parse::<SocketAddr>().unwrap()
+    );
+    let unspec_v6: SocketAddr = "[::]:49222".parse().unwrap();
+    assert_eq!(
+        resolve_connect_addr(unspec_v6, "fedora", &resolved_v6).unwrap(),
+        "[fd7a::42]:49222".parse::<SocketAddr>().unwrap()
+    );
+    // Unspecified IPv4 with only IPv6 target errors rather than returning 0.0.0.0.
+    assert!(resolve_connect_addr(unspec_v4, "fedora", &resolved_v6).is_err());
+
+    // Loopback returned for a remote host is rejected with guidance; local host stays allowed.
+    let loopback: SocketAddr = "127.0.0.1:49222".parse().unwrap();
+    let err = resolve_connect_addr(loopback, "fedora", &resolved_v4).unwrap_err();
+    assert!(err.to_string().contains("loopback"), "got: {err}");
+    assert_eq!(
+        resolve_connect_addr(loopback, "localhost", &ResolvedSshHost::default()).unwrap(),
+        loopback
+    );
+
+    // Low-level fallback connectors refuse to connect to unspecified addresses directly.
+    let dummy_pin = CertPin::new([0u8; 32]);
+    let cfg = FallbackConfig::default();
+    assert!(
+        connect_serial_fallback(unspec_v4, dummy_pin, cfg)
+            .await
+            .is_err()
+    );
+    assert!(
+        connect_serial_fallback(unspec_v6, dummy_pin, cfg)
+            .await
+            .is_err()
+    );
+    assert!(
+        connect_tcp_tls_fallback(unspec_v4, dummy_pin, cfg)
+            .await
+            .is_err()
+    );
+    assert!(
+        connect_tcp_tls_fallback(unspec_v6, dummy_pin, cfg)
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn ssh_config_bom_error_guides_utf8_without_bom() {
+    use hsl_client::ssh::check_ssh_config_no_bom;
+    let path = std::env::temp_dir().join(format!(
+        "hsl-bom-msg-{}-{}.cfg",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(&path, b"\xEF\xBB\xBFHost fedora\n").unwrap();
+    let err = check_ssh_config_no_bom(&path).unwrap_err();
+    let _ = std::fs::remove_file(&path);
+    assert!(matches!(err, ClientError::SshConfigBom(_)));
+    let msg = err.to_string();
+    assert!(
+        msg.contains("UTF-8 without BOM"),
+        "expected UTF-8 without BOM guidance, got: {msg}"
+    );
+}

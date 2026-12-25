@@ -42,7 +42,7 @@ pub enum ClientError {
     AuthRejected(hsl_proto::DisconnectReason),
 
     #[error(
-        "SSH config file contains a BOM (remove BOM manually; temporary -F generation is disabled): {0}"
+        "SSH config file contains a BOM: {0} (re-save it as UTF-8 without BOM; automatic BOM stripping / temporary -F generation is disabled)"
     )]
     SshConfigBom(String),
 

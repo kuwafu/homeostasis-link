@@ -34,7 +34,8 @@ pub use roaming::{bind_ephemeral_udp, rebind_quic_endpoint, suppress_udp_connres
 pub use ssh::{
     BOOTSTRAP_READY_MAGIC, BOOTSTRAP_READY_TIMEOUT, MAX_SSH_STDERR_BYTES, ResolvedSshHost,
     check_ssh_config_no_bom, drain_pipe_bounded, parse_secret_hex, parse_ssh_g_output,
-    skip_noise_until_magic, version_mismatch_guidance,
+    resolve_connect_addr, run_ssh_bootstrap_with_host, skip_noise_until_magic,
+    version_mismatch_guidance,
 };
 pub use terminal::{
     TerminalSize, VT_DISABLE_SEQ, VT_KITTY_POP_SEQ, build_vt_disable_seq, terminal_size_from_window,

@@ -614,6 +614,26 @@ pub fn format_token_hex(token: &hsl_proto::SecretBytes) -> Zeroizing<String> {
     token_hex
 }
 
+/// Rewrite an unspecified listen address (`0.0.0.0` / `::`) returned by the daemon using
+/// `SSH_CONNECTION`'s server IP (3rd whitespace-separated field) when available and compatible.
+pub fn resolve_bootstrap_addr(addr_str: &str, ssh_connection: Option<&str>) -> String {
+    let Ok(addr) = addr_str.parse::<SocketAddr>() else {
+        return addr_str.to_string();
+    };
+    if !addr.ip().is_unspecified() {
+        return addr_str.to_string();
+    }
+    if let Some(ssh_ip) = ssh_connection
+        .and_then(|s| s.split_whitespace().nth(2))
+        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
+        .filter(|ip| !ip.is_unspecified() && !(addr.is_ipv4() && ip.is_ipv6()))
+    {
+        return SocketAddr::new(ssh_ip, addr.port()).to_string();
+    }
+    addr_str.to_string()
+}
+
 fn emit_token_response<W: Write>(
     out: &mut W,
     paths: &StatePaths,
@@ -631,8 +651,10 @@ fn emit_token_response<W: Write>(
             token,
             ..
         } => {
+            let ssh_conn = std::env::var("SSH_CONNECTION").ok();
+            let reply_addr = resolve_bootstrap_addr(&addr, ssh_conn.as_deref());
             let token_hex = format_token_hex(&token);
-            writeln!(out, "OK {addr} {pin_hex} {}", token_hex.as_str())?;
+            writeln!(out, "OK {reply_addr} {pin_hex} {}", token_hex.as_str())?;
         }
         IpcResponse::Error { message } => writeln!(out, "ERR {message}")?,
         _ => return Err(ServerError::Ipc("unexpected IPC response")),

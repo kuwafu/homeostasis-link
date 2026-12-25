@@ -97,6 +97,18 @@ impl ConnectedStream {
     }
 }
 
+fn ensure_connectable_addr(addr: SocketAddr) -> Result<(), ClientError> {
+    if addr.ip().is_unspecified() {
+        return Err(ClientError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to connect to unspecified address {addr} (specify a concrete IP/host)"
+            ),
+        )));
+    }
+    Ok(())
+}
+
 /// Serial late fallback:
 /// 1. Try QUIC (UDP) up to `cfg.quic_timeout` (default 2.5 s).
 /// 2. On timeout or failure, explicitly cancel/close the QUIC attempt.
@@ -106,6 +118,7 @@ pub async fn connect_serial_fallback(
     pin: CertPin,
     cfg: FallbackConfig,
 ) -> Result<ConnectedStream, ClientError> {
+    ensure_connectable_addr(addr)?;
     // Stage 1: QUIC primary attempt.
     let udp = bind_ephemeral_udp(addr)?;
     let endpoint = quinn::Endpoint::new(
@@ -148,6 +161,7 @@ pub async fn connect_tcp_tls_fallback(
     pin: CertPin,
     cfg: FallbackConfig,
 ) -> Result<ConnectedStream, ClientError> {
+    ensure_connectable_addr(addr)?;
     let deadline = tokio::time::Instant::now() + cfg.tcp_tls_timeout;
     let tcp = tokio::time::timeout_at(deadline, TcpStream::connect(addr))
         .await

@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -297,7 +298,17 @@ fn hex_nibble(b: u8) -> Option<u8> {
 /// startup timeout while concurrently draining stderr (capped at [`MAX_SSH_STDERR_BYTES`])
 /// so large stderr output can never deadlock the 64 KiB OS pipe. Secrets are never placed on argv.
 pub fn run_ssh_bootstrap(host: &str, request_line: &str) -> Result<Vec<String>, ClientError> {
-    resolve_ssh_host(host)?;
+    let (_resolved, lines) = run_ssh_bootstrap_with_host(host, request_line)?;
+    Ok(lines)
+}
+
+/// Same as [`run_ssh_bootstrap`], but also returns the `ssh -G` resolved host metadata so
+/// callers can substitute an unspecified server address (`0.0.0.0` / `::`).
+pub fn run_ssh_bootstrap_with_host(
+    host: &str,
+    request_line: &str,
+) -> Result<(ResolvedSshHost, Vec<String>), ClientError> {
+    let resolved = resolve_ssh_host(host)?;
 
     let mut child = Command::new(ssh_binary_name())
         .args([
@@ -384,7 +395,82 @@ pub fn run_ssh_bootstrap(host: &str, request_line: &str) -> Result<Vec<String>, 
     if !status.success() && lines.is_empty() {
         return Err(ClientError::SshFailed(stderr_text));
     }
-    Ok(lines)
+    Ok((resolved, lines))
+}
+
+fn is_loopback_target(target: &str) -> bool {
+    if target.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    target
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
+/// Resolve the server address returned by bootstrap into a connectable remote [`SocketAddr`].
+///
+/// - Unspecified addresses (`0.0.0.0` / `::`) are NEVER passed to `connect()` (Winsock raises
+///   `WSAEADDRNOTAVAIL` / `os error 10049`); they are replaced with the SSH target IP resolved
+///   from `ssh -G`'s `hostname` (falling back to `ssh_host`).
+/// - Loopback addresses (`127.0.0.1` / `::1`) returned for a non-loopback SSH host are rejected
+///   with an actionable error instead of connecting to the client's own loopback (`10061`).
+pub fn resolve_connect_addr(
+    server_addr: SocketAddr,
+    ssh_host: &str,
+    resolved: &ResolvedSshHost,
+) -> Result<SocketAddr, ClientError> {
+    let target_host = resolved
+        .hostname
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(ssh_host);
+
+    if server_addr.ip().is_unspecified() {
+        let port = server_addr.port();
+        let candidates: Vec<SocketAddr> = if let Ok(ip) = target_host.parse::<IpAddr>() {
+            vec![SocketAddr::new(ip.to_canonical(), port)]
+        } else {
+            (target_host, port)
+                .to_socket_addrs()
+                .map_err(|e| {
+                    ClientError::SshFailed(format!(
+                        "server returned unspecified address {server_addr} and failed to resolve SSH host '{target_host}': {e}"
+                    ))
+                })?
+                .map(|a| SocketAddr::new(a.ip().to_canonical(), a.port()))
+                .collect()
+        };
+
+        let non_unspec: Vec<SocketAddr> = candidates
+            .into_iter()
+            .filter(|a| !a.ip().is_unspecified())
+            .collect();
+        let chosen = if server_addr.is_ipv4() {
+            non_unspec.iter().copied().find(SocketAddr::is_ipv4)
+        } else {
+            non_unspec
+                .iter()
+                .copied()
+                .find(SocketAddr::is_ipv6)
+                .or_else(|| non_unspec.first().copied())
+        };
+        return chosen.ok_or_else(|| {
+            ClientError::SshFailed(format!(
+                "server returned unspecified address {server_addr} and no compatible IP was resolved for SSH host '{target_host}'"
+            ))
+        });
+    }
+
+    if server_addr.ip().is_loopback() && !is_loopback_target(target_host) {
+        return Err(ClientError::SshFailed(format!(
+            "remote hsl-server is listening on loopback {server_addr}, which is unreachable from '{target_host}'; restart remote daemon with `--listen <interface-ip>:{}` (e.g. tailscale0) or `--listen 0.0.0.0:{}`",
+            server_addr.port(),
+            server_addr.port()
+        )));
+    }
+
+    Ok(server_addr)
 }
 
 fn join_stderr(handle: Option<thread::JoinHandle<Vec<u8>>>) -> String {
