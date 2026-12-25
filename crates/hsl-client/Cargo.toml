@@ -3,6 +3,9 @@ name = "hsl-client"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+description.workspace = true
+repository.workspace = true
+readme.workspace = true
 
 [[bin]]
 name = "hsl"

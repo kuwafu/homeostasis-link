@@ -7,3 +7,7 @@
 *.lock.pid
 .DS_Store
 Thumbs.db
+*.exe
+.env
+.vscode/
+.idea/
