@@ -11,10 +11,11 @@ mod batch1_regression_tests {
     use hsl_proto::{DisconnectReason, Stream1Message, StreamId, VersionAck, VersionHello};
     use hsl_server::auth::AuthStore;
     use hsl_server::cert::generate_ephemeral_cert;
-    use hsl_server::daemon::{DaemonState, verify_peer_euid};
+    use hsl_server::daemon::DaemonState;
     use hsl_server::error::ServerError;
     use hsl_server::ipc::read_ipc_msg;
     use hsl_server::limits::{AuthRateLimiter, UnauthConnLimiter};
+    use hsl_server::platform::verify_peer_euid;
     use hsl_server::pty::PtyLaunch;
     use hsl_server::relay::handle_stream_session;
     use hsl_server::session::SessionManager;

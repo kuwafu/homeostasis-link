@@ -12,10 +12,8 @@ use quinn::{
 use rustls::ServerConfig as RustlsServerConfig;
 use tokio::sync::{Notify, oneshot, watch};
 
-#[cfg(unix)]
 use crate::daemon::DaemonState;
 use crate::error::ServerError;
-#[cfg(unix)]
 use crate::pty::{PtyLaunch, PtySession};
 use crate::ringbuf::{OutputRingBuffer, ReadChunk};
 
@@ -81,7 +79,6 @@ pub async fn read_frame_async(recv: &mut RecvStream) -> Result<Option<Frame>, Se
 }
 
 /// Handle a single Phase 1 QUIC connection (version negotiation + one PTY session).
-#[cfg(unix)]
 pub async fn handle_connection(conn: Connection, launch: PtyLaunch) -> Result<(), ServerError> {
     let (mut send, mut recv) = conn.accept_bi().await?;
 
@@ -111,7 +108,7 @@ pub async fn handle_connection(conn: Connection, launch: PtyLaunch) -> Result<()
     let (exit_tx, mut exit_rx) = watch::channel::<Option<i32>>(None);
 
     // 3. Task: non-blocking PTY master -> 32 MiB ring buffer.
-    let reader_master = Arc::clone(&master);
+    let reader_master = master.clone();
     let reader_ring = Arc::clone(&ring);
     let reader_notify = Arc::clone(&notify);
     let reader_pty = Arc::clone(&pty);
@@ -209,7 +206,7 @@ pub async fn handle_connection(conn: Connection, launch: PtyLaunch) -> Result<()
     // 5. Task: Stream 1 uplink -> PTY master / TIOCSWINSZ.
     let mut last_input_seq: u64 = 0;
     let uplink_pty = Arc::clone(&pty);
-    let uplink_master = Arc::clone(&master);
+    let uplink_master = master.clone();
     let uplink_task = tokio::spawn(async move {
         while let Some(frame) = read_frame_async(&mut recv).await? {
             if frame.stream != StreamId::Primary {
@@ -273,7 +270,6 @@ pub async fn handle_connection(conn: Connection, launch: PtyLaunch) -> Result<()
 
 /// Handle an authenticated Phase 2 daemon QUIC connection:
 /// version negotiation -> one-time token auth -> session grant/conflict check -> PTY relay.
-#[cfg(unix)]
 pub async fn handle_authenticated_connection(
     conn: Connection,
     state: Arc<DaemonState>,
@@ -399,7 +395,6 @@ pub async fn handle_authenticated_connection(
     res
 }
 
-#[cfg(unix)]
 async fn relay_pty_session(
     mut send: SendStream,
     mut recv: RecvStream,
@@ -412,7 +407,7 @@ async fn relay_pty_session(
     let notify = Arc::new(Notify::new());
     let (exit_tx, mut exit_rx) = watch::channel::<Option<i32>>(None);
 
-    let reader_master = Arc::clone(&master);
+    let reader_master = master.clone();
     let reader_ring = Arc::clone(&ring);
     let reader_notify = Arc::clone(&notify);
     let reader_pty = Arc::clone(&pty);
@@ -504,7 +499,7 @@ async fn relay_pty_session(
 
     let mut last_input_seq: u64 = 0;
     let uplink_pty = Arc::clone(&pty);
-    let uplink_master = Arc::clone(&master);
+    let uplink_master = master.clone();
     let mut uplink_task = tokio::spawn(async move {
         while let Some(frame) = read_frame_async(&mut recv).await? {
             if frame.stream != StreamId::Primary {

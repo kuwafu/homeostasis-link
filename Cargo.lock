@@ -265,6 +265,7 @@ name = "hsl-client"
 version = "0.1.0"
 dependencies = [
  "hsl-proto",
+ "nix",
  "quinn",
  "rcgen",
  "rustls",
@@ -299,6 +300,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

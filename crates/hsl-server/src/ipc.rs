@@ -1,12 +1,11 @@
 use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 
 use hsl_proto::SecretBytes;
 
 use crate::error::ServerError;
+use crate::platform::{IPC_DEFAULT_TIMEOUT, IpcListenerBackend, PlatformIpcListener, connect_ipc};
 use crate::session::SessionInfo;
 
 /// Hard upper bound for local `daemon.sock` IPC messages (64 KiB).
@@ -237,18 +236,14 @@ impl IpcResponse {
     }
 }
 
-/// Bind `daemon.sock` with mode `0o600`.
-pub fn bind_unix_socket(sock_path: &Path) -> Result<UnixListener, ServerError> {
-    let listener = UnixListener::bind(sock_path)?;
-    std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
+/// Bind the platform local IPC endpoint with owner-only permissions.
+pub fn bind_ipc_listener(endpoint: &Path) -> Result<PlatformIpcListener, ServerError> {
+    PlatformIpcListener::bind(endpoint)
 }
 
-/// Send one IPC request to `daemon.sock` with bounded I/O timeouts and decode the response.
+/// Send one IPC request to the local daemon endpoint with bounded I/O timeouts and decode the response.
 pub fn send_ipc_request(sock_path: &Path, req: &IpcRequest) -> Result<IpcResponse, ServerError> {
-    let mut stream = UnixStream::connect(sock_path)?;
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
-    stream.set_write_timeout(Some(std::time::Duration::from_secs(3)))?;
+    let mut stream = connect_ipc(sock_path, IPC_DEFAULT_TIMEOUT)?;
     write_ipc_msg(&mut stream, &req.encode())?;
     let payload = read_ipc_msg(&mut stream)?;
     IpcResponse::decode(&payload)

@@ -143,7 +143,6 @@ fn main() {
     }
 }
 
-#[cfg(unix)]
 fn dispatch(mode: CommandMode) -> Result<(), hsl_server::ServerError> {
     use hsl_server::daemon::{prepare_detached_daemon, run_bootstrap, run_daemon};
     use hsl_server::ipc::{IpcRequest, IpcResponse, send_ipc_request};
@@ -253,7 +252,6 @@ fn dispatch(mode: CommandMode) -> Result<(), hsl_server::ServerError> {
     }
 }
 
-#[cfg(unix)]
 async fn run_manual(addr: SocketAddr) -> Result<(), hsl_server::ServerError> {
     let generated = generate_ephemeral_cert()?;
     let pin_hex = format_pin_hex(&generated.pin);
@@ -282,11 +280,4 @@ async fn run_manual(addr: SocketAddr) -> Result<(), hsl_server::ServerError> {
     }
 
     Ok(())
-}
-
-#[cfg(not(unix))]
-fn dispatch(_mode: CommandMode) -> Result<(), hsl_server::ServerError> {
-    Err(hsl_server::ServerError::InvalidState(
-        "hsl-server is supported on Unix platforms only",
-    ))
 }

@@ -1,14 +1,11 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
 use std::net::SocketAddr;
-use std::os::unix::net::UnixListener as StdUnixListener;
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hsl_proto::PROTOCOL_VERSION;
-use nix::libc;
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
@@ -17,10 +14,14 @@ use crate::auth::AuthStore;
 use crate::cert::{format_pin_hex, generate_ephemeral_cert};
 use crate::error::ServerError;
 use crate::ipc::{
-    BOOTSTRAP_READY_MAGIC, IpcRequest, IpcResponse, bind_unix_socket, format_listen_addr,
+    BOOTSTRAP_READY_MAGIC, IpcRequest, IpcResponse, bind_ipc_listener, format_listen_addr,
     read_ipc_msg, send_ipc_request, write_ipc_msg,
 };
 use crate::limits::{AuthRateLimiter, DEFAULT_MAX_UNAUTH_QUIC, UnauthConnLimiter};
+use crate::platform::{
+    IpcListenerBackend, PlatformIpcConnection, install_daemon_signal_handlers,
+    is_addr_not_available, remove_ipc_endpoint, spawn_detached_daemon_child,
+};
 use crate::pty::PtyLaunch;
 use crate::quic::build_quinn_server_config;
 use crate::relay::{LiveSessionRuntime, StreamExtras, handle_stream_session_with_extras};
@@ -63,9 +64,7 @@ pub fn bind_quic_endpoint_with_retry(
     loop {
         match quinn::Endpoint::server(quinn_cfg.clone(), addr) {
             Ok(ep) => return Ok(ep),
-            Err(err)
-                if err.raw_os_error() == Some(libc::EADDRNOTAVAIL) && attempt < max_retries =>
-            {
+            Err(err) if is_addr_not_available(&err) && attempt < max_retries => {
                 attempt += 1;
                 std::thread::sleep(retry_delay);
             }
@@ -102,9 +101,7 @@ pub async fn run_daemon(
     let tcp_listener = TcpListener::bind(local_addr).await?;
     let tls_acceptor = TlsAcceptor::from(tcp_tls_config);
 
-    let std_unix: StdUnixListener = bind_unix_socket(&paths.sock_path)?;
-    std_unix.set_nonblocking(true)?;
-    let unix_listener = UnixListener::from_std(std_unix)?;
+    let ipc_listener = bind_ipc_listener(&paths.sock_path)?;
 
     logger.log_line(&format!(
         "daemon started listen={addr_str} (udp+tcp) protocol={PROTOCOL_VERSION}"
@@ -123,14 +120,19 @@ pub async fn run_daemon(
         shutdown: Notify::new(),
     });
 
+    let sig_state = Arc::clone(&state);
+    install_daemon_signal_handlers(move || {
+        sig_state.shutdown.notify_waiters();
+    });
+
     let ipc_state = Arc::clone(&state);
     let ipc_task = tokio::spawn(async move {
         loop {
-            match unix_listener.accept().await {
-                Ok((stream, _)) => {
+            match ipc_listener.accept(IPC_IO_TIMEOUT).await {
+                Ok(conn) => {
                     let st = Arc::clone(&ipc_state);
                     tokio::spawn(async move {
-                        let _ = handle_ipc_connection(stream, st).await;
+                        let _ = handle_ipc_connection(conn, st).await;
                     });
                 }
                 Err(err) => {
@@ -285,7 +287,7 @@ pub async fn run_daemon(
     tcp_task.abort();
     shutdown_daemon(&state, Some(&shutdown_endpoint)).await;
     quic_task.abort();
-    let _ = std::fs::remove_file(&paths.sock_path);
+    remove_ipc_endpoint(&paths.sock_path);
     Ok(())
 }
 
@@ -320,37 +322,15 @@ pub async fn shutdown_daemon(state: &DaemonState, endpoint: Option<&quinn::Endpo
     }
 }
 
-/// Verify that a connected Unix domain socket peer shares the server's effective UID.
-pub fn verify_peer_euid(stream: &std::os::unix::net::UnixStream) -> Result<(), ServerError> {
-    #[cfg(target_os = "linux")]
-    {
-        use nix::sys::socket::{getsockopt, sockopt};
-        let cred = getsockopt(stream, sockopt::PeerCredentials)?;
-        let euid = nix::unistd::geteuid().as_raw();
-        if cred.uid() != euid {
-            return Err(ServerError::Ipc("peer UID does not match daemon EUID"));
-        }
-    }
-    let _ = stream;
-    Ok(())
-}
-
 async fn handle_ipc_connection(
-    stream: tokio::net::UnixStream,
+    mut conn: PlatformIpcConnection,
     state: Arc<DaemonState>,
 ) -> Result<(), ServerError> {
-    let std_stream = stream.into_std()?;
-    std_stream.set_nonblocking(false)?;
-    std_stream.set_read_timeout(Some(IPC_IO_TIMEOUT))?;
-    std_stream.set_write_timeout(Some(IPC_IO_TIMEOUT))?;
-    verify_peer_euid(&std_stream)?;
-
     tokio::task::spawn_blocking(move || {
-        let mut s = std_stream;
-        let payload = read_ipc_msg(&mut s)?;
+        let payload = read_ipc_msg(&mut conn)?;
         let req = IpcRequest::decode(&payload)?;
         let resp = process_ipc_request(&state, req);
-        write_ipc_msg(&mut s, &resp.encode())?;
+        write_ipc_msg(&mut conn, &resp.encode())?;
         Ok::<(), ServerError>(())
     })
     .await
@@ -474,18 +454,7 @@ pub fn ensure_daemon_running(
     }
 
     let exe = std::env::current_exe()?;
-    let mut cmd = Command::new(exe);
-    cmd.arg("daemon")
-        .arg("--listen")
-        .arg(listen_addr.to_string());
-    if retry_bind {
-        cmd.arg("--retry-bind");
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // Spawn detached so parent SSH session never hangs waiting on inherited pipes.
-    let _child = cmd.spawn()?;
+    spawn_detached_daemon_child(&exe, listen_addr, retry_bind)?;
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {

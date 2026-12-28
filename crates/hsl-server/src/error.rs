@@ -30,10 +30,6 @@ pub enum ServerError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
-    #[cfg(unix)]
-    #[error("unix syscall error: {0}")]
-    Nix(#[from] nix::Error),
-
     #[error("daemon lock is already held by another hsl-server instance")]
     AlreadyLocked,
 

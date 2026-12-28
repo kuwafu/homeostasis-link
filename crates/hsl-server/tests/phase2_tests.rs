@@ -1,4 +1,3 @@
-use std::fs;
 use std::time::{Duration, Instant};
 
 use hsl_proto::{DisconnectReason, SecretBytes, sign_challenge};
@@ -104,6 +103,7 @@ fn session_limit_enforced_at_16() {
 #[cfg(unix)]
 mod unix_daemon_tests {
     use super::*;
+    use std::fs;
     use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;

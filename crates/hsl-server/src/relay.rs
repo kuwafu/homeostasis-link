@@ -213,7 +213,7 @@ impl LiveSessionRuntime {
         let rt_ref: Arc<Mutex<Option<mpsc::Sender<Stream2Message>>>> = Arc::new(Mutex::new(None));
         let transfer_counter = Arc::new(AtomicU64::new(1));
 
-        let reader_master = Arc::clone(&master);
+        let reader_master = master.clone();
         let reader_ring = Arc::clone(&ring);
         let reader_notify = Arc::clone(&notify);
         let reader_pty = Arc::clone(&pty);
