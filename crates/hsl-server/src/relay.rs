@@ -952,31 +952,59 @@ async fn write_frame_interruptible<W: AsyncWrite + Unpin>(
     kick_rx: &mut oneshot::Receiver<DisconnectReason>,
     write_timeout: Duration,
     exit_rx: &watch::Receiver<Option<i32>>,
-) -> Result<Option<DisconnectReason>, ServerError> {
+) -> Result<Option<(DisconnectReason, bool)>, ServerError> {
+    let mut written = 0usize;
     let write_fut = async {
-        writer.write_all(frame_bytes).await?;
+        while written < frame_bytes.len() {
+            let n = writer.write(&frame_bytes[written..]).await?;
+            if n == 0 {
+                return Err(ServerError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write frame bytes",
+                )));
+            }
+            written += n;
+        }
         writer.flush().await?;
         Ok::<(), ServerError>(())
     };
-    tokio::select! {
+    let (reason, mid_frame) = tokio::select! {
         res = write_fut => {
             res?;
-            Ok(None)
+            return Ok(None);
         }
         kick = &mut *kick_rx => {
             match kick {
-                Ok(reason) => Ok(Some(reason)),
-                Err(_) if exit_rx.borrow().is_none() => Ok(Some(DisconnectReason::ReplacedByNewClient)),
-                Err(_) => Ok(None),
+                Ok(reason) => (reason, written > 0 && written < frame_bytes.len()),
+                Err(_) if exit_rx.borrow().is_none() => {
+                    (DisconnectReason::ReplacedByNewClient, written > 0 && written < frame_bytes.len())
+                }
+                Err(_) => return Ok(None),
             }
         }
         () = tokio::time::sleep(write_timeout) => {
-            Err(ServerError::Io(std::io::Error::new(
+            return Err(ServerError::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "downlink write timeout",
-            )))
+            )));
         }
-    }
+    };
+
+    // If kicked mid-frame, allow a brief grace period to finish the current frame so the
+    // following Disconnect control frame lands on a clean framing boundary.
+    let frame_clean = if mid_frame {
+        matches!(
+            tokio::time::timeout(Duration::from_millis(20), async {
+                writer.write_all(&frame_bytes[written..]).await?;
+                writer.flush().await
+            },)
+            .await,
+            Ok(Ok(()))
+        )
+    } else {
+        true
+    };
+    Ok(Some((reason, frame_clean)))
 }
 
 async fn try_send_disconnect<W: AsyncWrite + Unpin>(
@@ -1285,7 +1313,7 @@ where
             let lowat_ready = lowat_probe.as_ref().is_none_or(LowatProbe::is_lowat_ready);
             // Drain Stream 1 first; insert one Stream 2 chunk only when Stream 1 is empty AND LOWAT ready.
             if let Some(frame_bytes) = tx_queue.pop_next(lowat_ready) {
-                if let Some(reason) = write_frame_interruptible(
+                if let Some((reason, frame_clean)) = write_frame_interruptible(
                     &mut writer,
                     &frame_bytes,
                     &mut kick_rx,
@@ -1294,7 +1322,9 @@ where
                 )
                 .await?
                 {
-                    try_send_disconnect(&mut writer, &mut ctrl_seq, reason).await;
+                    if frame_clean {
+                        try_send_disconnect(&mut writer, &mut ctrl_seq, reason).await;
+                    }
                     return Err(ServerError::AuthRejected(reason));
                 }
                 continue;

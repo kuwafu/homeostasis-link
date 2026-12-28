@@ -14,8 +14,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
 };
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
@@ -69,18 +69,7 @@ fn create_pipe_instance(pipe_name: &str, sddl: &str) -> Result<OwnedHandle, Serv
 /// Authenticated local Windows Named Pipe stream with bounded overlapped I/O timeouts.
 pub struct PlatformIpcConnection {
     handle: OwnedHandle,
-    is_server: bool,
     io_timeout: Duration,
-}
-
-impl Drop for PlatformIpcConnection {
-    fn drop(&mut self) {
-        if self.is_server {
-            unsafe {
-                let _ = DisconnectNamedPipe(self.handle.raw());
-            }
-        }
-    }
 }
 
 impl Read for PlatformIpcConnection {
@@ -209,7 +198,6 @@ impl IpcListenerBackend for PlatformIpcListener {
 
         Ok(PlatformIpcConnection {
             handle: connected,
-            is_server: true,
             io_timeout,
         })
     }
@@ -240,7 +228,6 @@ pub fn connect_ipc(
             Ok(handle) => {
                 return Ok(PlatformIpcConnection {
                     handle,
-                    is_server: false,
                     io_timeout: timeout,
                 });
             }
