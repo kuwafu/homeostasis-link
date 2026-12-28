@@ -1,10 +1,11 @@
 use std::env;
 use std::net::SocketAddr;
 
-use hsl_client::fallback::{FallbackConfig, run_resilient_session};
-use hsl_client::quic::{parse_pin_hex, run_quic_session};
+use hsl_client::fallback::{FallbackConfig, run_resilient_session_with_resize};
+use hsl_client::quic::{parse_pin_hex, run_quic_session_with_resize};
 use hsl_client::ssh::{
-    parse_secret_hex, resolve_connect_addr, run_ssh_bootstrap, run_ssh_bootstrap_with_host,
+    RemoteOs, parse_secret_hex, resolve_connect_addr, run_ssh_bootstrap_for_os,
+    run_ssh_bootstrap_with_host_for_os,
 };
 use hsl_client::terminal::TerminalGuard;
 use tokio::sync::mpsc;
@@ -12,16 +13,21 @@ use tokio::sync::mpsc;
 enum CliMode {
     /// Phase 1 manual connection (`hsl --addr <ADDR> --pin <HEX>`).
     Manual { addr: SocketAddr, pin_hex: String },
-    /// Phase 2 SSH-bootstrapped connection (`hsl <host> [--attach <ID>] [--force|-d]`).
+    /// Phase 2 SSH-bootstrapped connection (`hsl <host> [--attach <ID>] [--force|-d] [--remote-os auto|unix|windows]`).
     Connect {
         host: String,
         attach: Option<u64>,
         force: bool,
+        remote_os: RemoteOs,
     },
     /// Thin SSH wrapper for `hsl <host> --list`.
-    List { host: String },
+    List { host: String, remote_os: RemoteOs },
     /// Thin SSH wrapper for `hsl <host> --kill <ID>`.
-    Kill { host: String, session_id: u64 },
+    Kill {
+        host: String,
+        session_id: u64,
+        remote_os: RemoteOs,
+    },
 }
 
 fn parse_args() -> Result<CliMode, String> {
@@ -33,6 +39,7 @@ fn parse_args() -> Result<CliMode, String> {
     let mut kill_id: Option<u64> = None;
     let mut attach_id: Option<u64> = None;
     let mut force = false;
+    let mut remote_os = RemoteOs::Auto;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -68,9 +75,15 @@ fn parse_args() -> Result<CliMode, String> {
                         .map_err(|_| format!("invalid session id: {raw}"))?,
                 );
             }
+            "--remote-os" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--remote-os requires <auto|unix|windows>".to_string())?;
+                remote_os = raw.parse::<RemoteOs>()?;
+            }
             "-h" | "--help" => {
                 println!(
-                    "Usage:\n  hsl --addr <ADDR:PORT> --pin <SHA256_HEX>\n  hsl <host> [--attach <ID>] [--force|-d]\n  hsl <host> --list\n  hsl <host> --kill <ID>"
+                    "Usage:\n  hsl --addr <ADDR:PORT> --pin <SHA256_HEX>\n  hsl <host> [--attach <ID>] [--force|-d] [--remote-os auto|unix|windows]\n  hsl <host> --list [--remote-os auto|unix|windows]\n  hsl <host> --kill <ID> [--remote-os auto|unix|windows]"
                 );
                 std::process::exit(0);
             }
@@ -99,14 +112,19 @@ fn parse_args() -> Result<CliMode, String> {
 
     let host = host.ok_or_else(|| "missing <host> (or --addr/--pin)".to_string())?;
     if list {
-        Ok(CliMode::List { host })
+        Ok(CliMode::List { host, remote_os })
     } else if let Some(session_id) = kill_id {
-        Ok(CliMode::Kill { host, session_id })
+        Ok(CliMode::Kill {
+            host,
+            session_id,
+            remote_os,
+        })
     } else {
         Ok(CliMode::Connect {
             host,
             attach: attach_id,
             force,
+            remote_os,
         })
     }
 }
@@ -122,21 +140,10 @@ async fn main() {
     };
 
     match mode {
-        CliMode::List { host } => match run_ssh_bootstrap(&host, "LIST") {
-            Ok(lines) => {
-                for line in lines.iter().skip(1) {
-                    println!("{line}");
-                }
-            }
-            Err(err) => {
-                eprintln!("hsl: {err}");
-                std::process::exit(1);
-            }
-        },
-        CliMode::Kill { host, session_id } => {
-            match run_ssh_bootstrap(&host, &format!("KILL {session_id}")) {
+        CliMode::List { host, remote_os } => {
+            match run_ssh_bootstrap_for_os(&host, "LIST", remote_os) {
                 Ok(lines) => {
-                    for line in lines {
+                    for line in lines.iter().skip(1) {
                         println!("{line}");
                     }
                 }
@@ -146,6 +153,21 @@ async fn main() {
                 }
             }
         }
+        CliMode::Kill {
+            host,
+            session_id,
+            remote_os,
+        } => match run_ssh_bootstrap_for_os(&host, &format!("KILL {session_id}"), remote_os) {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+            Err(err) => {
+                eprintln!("hsl: {err}");
+                std::process::exit(1);
+            }
+        },
         CliMode::Manual { addr, pin_hex } => {
             let pin = match parse_pin_hex(&pin_hex) {
                 Ok(p) => p,
@@ -160,13 +182,15 @@ async fn main() {
             host,
             attach,
             force,
+            remote_os,
         } => {
             let req = match (attach, force) {
                 (None, _) => "NEW".to_string(),
                 (Some(id), false) => format!("ATTACH {id}"),
                 (Some(id), true) => format!("ATTACH {id} FORCE"),
             };
-            let (resolved, lines) = match run_ssh_bootstrap_with_host(&host, &req) {
+            let (resolved, lines) = match run_ssh_bootstrap_with_host_for_os(&host, &req, remote_os)
+            {
                 Ok(pair) => pair,
                 Err(err) => {
                     eprintln!("hsl: {err}");
@@ -253,13 +277,15 @@ async fn run_interactive(kind: SessionKind) -> ! {
 
     let (input_tx, input_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     guard.spawn_input_reader(input_tx);
+    let resize_rx = guard.spawn_resize_watcher();
 
     let result = match kind {
         SessionKind::Manual { addr, pin } => {
-            run_quic_session(
+            run_quic_session_with_resize(
                 addr,
                 pin,
                 input_rx,
+                resize_rx,
                 |chunk| guard.write_stdout(chunk),
                 || guard.current_size(),
             )
@@ -270,13 +296,14 @@ async fn run_interactive(kind: SessionKind) -> ! {
             pin,
             token,
             force,
-        } => run_resilient_session(
+        } => run_resilient_session_with_resize(
             addr,
             pin,
             token,
             force,
             FallbackConfig::default(),
             input_rx,
+            resize_rx,
             |chunk| guard.write_stdout(chunk),
             || guard.current_size(),
             |active| guard.set_kitty_pushed(active),

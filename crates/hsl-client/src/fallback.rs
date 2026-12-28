@@ -17,7 +17,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::batch::OutputBatcher;
 use crate::catchup::{CatchupQueryFilter, sanitize_control_chars};
-use crate::clipboard::{Osc52Reassembler, write_clipboard_text};
+use crate::clipboard::{Osc52Reassembler, deliver_clipboard_output};
 use crate::error::ClientError;
 use crate::escape::{EscapeFilter, EscapeOutcome};
 use crate::health::{
@@ -276,7 +276,42 @@ pub async fn run_resilient_session<FWrite, FSize, FKitty>(
     initial_token: SecretBytes,
     force: bool,
     cfg: FallbackConfig,
+    input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    write_out: FWrite,
+    get_size: FSize,
+    on_kitty: FKitty,
+) -> Result<(i32, TransportKind), ClientError>
+where
+    FWrite: FnMut(&[u8]) -> io::Result<()>,
+    FSize: FnMut() -> Option<TerminalSize>,
+    FKitty: FnMut(bool),
+{
+    run_resilient_session_with_resize(
+        addr,
+        pin,
+        initial_token,
+        force,
+        cfg,
+        input_rx,
+        None,
+        write_out,
+        get_size,
+        on_kitty,
+    )
+    .await
+}
+
+/// Same as [`run_resilient_session`], accepting an optional event-driven `resize_rx`
+/// (used on Unix via `SIGWINCH` -> `TIOCGWINSZ`; when `None`, falls back to periodic polling).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_resilient_session_with_resize<FWrite, FSize, FKitty>(
+    addr: SocketAddr,
+    pin: CertPin,
+    initial_token: SecretBytes,
+    force: bool,
+    cfg: FallbackConfig,
     mut input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut resize_rx: Option<mpsc::UnboundedReceiver<TerminalSize>>,
     mut write_out: FWrite,
     mut get_size: FSize,
     mut on_kitty: FKitty,
@@ -348,6 +383,7 @@ where
                     &mut backoff,
                     &mut last_received_seq,
                     &mut input_rx,
+                    &mut resize_rx,
                     &mut write_out,
                     &mut get_size,
                     &mut on_kitty,
@@ -374,6 +410,7 @@ where
                     &mut backoff,
                     &mut last_received_seq,
                     &mut input_rx,
+                    &mut resize_rx,
                     &mut write_out,
                     &mut get_size,
                     &mut on_kitty,
@@ -463,11 +500,24 @@ enum StepOutcome {
     Disconnected(DisconnectReason),
 }
 
-fn handle_stream2_frame(frame: Frame, osc52_reassembler: &mut Osc52Reassembler) {
+fn handle_stream2_frame<FWrite>(
+    frame: Frame,
+    osc52_reassembler: &mut Osc52Reassembler,
+    batcher: &mut OutputBatcher,
+    write_out: &mut FWrite,
+) -> Result<(), ClientError>
+where
+    FWrite: FnMut(&[u8]) -> io::Result<()>,
+{
     match Stream2Message::decode(&frame.payload) {
         Ok(s2_msg) => match osc52_reassembler.feed(s2_msg) {
             Ok(Some(text)) => {
-                if let Err(err) = write_clipboard_text(&text) {
+                // Flush complete UTF-8 Stream 1 output before emitting Unix OSC 52 passthrough
+                // so Stream 1 and Stream 2 stay serialized without splitting UTF-8 sequences.
+                if let Some(chunk) = batcher.flush_utf8_now(Instant::now()) {
+                    write_out(&chunk).map_err(ClientError::LocalOutput)?;
+                }
+                if let Err(err) = deliver_clipboard_output(&text, write_out) {
                     eprintln!("hsl: warning: {err}");
                 }
             }
@@ -480,6 +530,7 @@ fn handle_stream2_frame(frame: Frame, osc52_reassembler: &mut Osc52Reassembler) 
             eprintln!("hsl: warning: invalid Stream 2 message: {err}");
         }
     }
+    Ok(())
 }
 
 fn warn_client_osc52_event(ev: Osc52Event) {
@@ -518,6 +569,7 @@ async fn drive_stream<R, W, FWrite, FSize, FKitty>(
     backoff: &mut ReconnectBackoff,
     last_received_seq: &mut u64,
     input_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    resize_rx: &mut Option<mpsc::UnboundedReceiver<TerminalSize>>,
     write_out: &mut FWrite,
     get_size: &mut FSize,
     on_kitty: &mut FKitty,
@@ -712,6 +764,7 @@ where
             }
         };
 
+        let poll_resize = resize_rx.is_none();
         tokio::select! {
             maybe_s1 = s1_rx.recv() => {
                 let frame_res = maybe_s1.unwrap_or(Ok(None));
@@ -811,7 +864,12 @@ where
                     }
                     Ok(Some(frame)) if frame.stream == StreamId::Clipboard => {
                         last_traffic = Instant::now();
-                        handle_stream2_frame(frame, &mut osc52_reassembler);
+                        handle_stream2_frame(
+                            frame,
+                            &mut osc52_reassembler,
+                            &mut batcher,
+                            write_out,
+                        )?;
                     }
                     Ok(Some(_)) => {}
                     Ok(None) => {
@@ -832,7 +890,12 @@ where
                 match maybe_s2 {
                     Some(frame) => {
                         last_traffic = Instant::now();
-                        handle_stream2_frame(frame, &mut osc52_reassembler);
+                        handle_stream2_frame(
+                            frame,
+                            &mut osc52_reassembler,
+                            &mut batcher,
+                            write_out,
+                        )?;
                     }
                     None => {
                         // Uni-stream task ended; disable arm to avoid busy-polling None.
@@ -896,7 +959,39 @@ where
                     None => break Ok(StepOutcome::Exited(0)),
                 }
             }
-            _ = resize_tick.tick() => {
+            maybe_resize = async {
+                match resize_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match maybe_resize {
+                    Some(size) if Some(size) != last_size => {
+                        last_size = Some(size);
+                        if catchup_complete {
+                            ctrl_seq += 1;
+                            let msg = Stream1Message::Resize {
+                                ctrl_seq,
+                                cols: size.cols,
+                                rows: size.rows,
+                            };
+                            write_frame_io(&mut writer, StreamId::Primary, &msg.encode()?).await?;
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        // Signal watcher ended; disable arm to avoid busy-polling None.
+                        *resize_rx = None;
+                    }
+                }
+            }
+            _ = async {
+                if poll_resize {
+                    resize_tick.tick().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
                 if catchup_complete {
                     let current = get_size();
                     if current.is_some() && current != last_size {

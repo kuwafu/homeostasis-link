@@ -132,3 +132,49 @@ fn escape_fsm_suspends_during_bracketed_paste_across_chunks() {
         }
     );
 }
+
+#[test]
+fn remote_os_parsing_and_bootstrap_commands() {
+    use hsl_client::{RemoteOs, bootstrap_remote_command, looks_like_windows_cmd_not_found};
+
+    assert_eq!("auto".parse::<RemoteOs>().unwrap(), RemoteOs::Auto);
+    assert_eq!("unix".parse::<RemoteOs>().unwrap(), RemoteOs::Unix);
+    assert_eq!("linux".parse::<RemoteOs>().unwrap(), RemoteOs::Unix);
+    assert_eq!("windows".parse::<RemoteOs>().unwrap(), RemoteOs::Windows);
+    assert_eq!("WIN".parse::<RemoteOs>().unwrap(), RemoteOs::Windows);
+    assert!("solaris".parse::<RemoteOs>().is_err());
+
+    assert_eq!(
+        bootstrap_remote_command(RemoteOs::Auto),
+        ["hsl-server", "--bootstrap"]
+    );
+    assert_eq!(
+        bootstrap_remote_command(RemoteOs::Unix),
+        ["hsl-server", "--bootstrap"]
+    );
+    assert_eq!(
+        bootstrap_remote_command(RemoteOs::Windows),
+        ["hsl-server.exe", "--bootstrap"]
+    );
+
+    // Windows cmd.exe / PowerShell errors trigger fallback.
+    assert!(looks_like_windows_cmd_not_found(
+        "'hsl-server' is not recognized as an internal or external command,\r\noperable program or batch file."
+    ));
+    assert!(looks_like_windows_cmd_not_found(
+        "hsl-server : The term 'hsl-server' is not recognized as the name of a cmdlet, function, script file, or operable program."
+    ));
+    assert!(looks_like_windows_cmd_not_found("CommandNotFoundException"));
+    assert!(looks_like_windows_cmd_not_found(
+        "'hsl-server' は、内部コマンドまたは外部コマンド、操作可能なプログラムまたはバッチ ファイルとして認識されていません。"
+    ));
+
+    // Standard Unix errors must NOT trigger a redundant second SSH RTT.
+    assert!(!looks_like_windows_cmd_not_found(
+        "bash: line 1: hsl-server: command not found"
+    ));
+    assert!(!looks_like_windows_cmd_not_found(
+        "zsh:1: command not found: hsl-server"
+    ));
+    assert!(!looks_like_windows_cmd_not_found("Permission denied"));
+}

@@ -105,6 +105,22 @@ where
     FWrite: FnMut(&[u8]) -> std::io::Result<()>,
     FSize: FnMut() -> Option<TerminalSize>,
 {
+    run_quic_session_with_resize(addr, pin, input_rx, None, write_out, get_size).await
+}
+
+/// Same as [`run_quic_session`], with optional event-driven `resize_rx` (`SIGWINCH` on Unix).
+pub async fn run_quic_session_with_resize<FWrite, FSize>(
+    addr: SocketAddr,
+    pin: CertPin,
+    input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    resize_rx: Option<mpsc::UnboundedReceiver<TerminalSize>>,
+    write_out: FWrite,
+    get_size: FSize,
+) -> Result<i32, ClientError>
+where
+    FWrite: FnMut(&[u8]) -> std::io::Result<()>,
+    FSize: FnMut() -> Option<TerminalSize>,
+{
     let bind_addr: SocketAddr = if addr.is_ipv6() {
         "[::]:0".parse().expect("valid ipv6 unspecified")
     } else {
@@ -130,7 +146,10 @@ where
         });
     }
 
-    relay_loop(conn, endpoint, send, recv, input_rx, write_out, get_size).await
+    relay_loop(
+        conn, endpoint, send, recv, input_rx, resize_rx, write_out, get_size,
+    )
+    .await
 }
 
 /// Open a QUIC connection, negotiate version, authenticate via one-time token, and relay I/O.
@@ -192,15 +211,20 @@ where
         }
     }
 
-    relay_loop(conn, endpoint, send, recv, input_rx, write_out, get_size).await
+    relay_loop(
+        conn, endpoint, send, recv, input_rx, None, write_out, get_size,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn relay_loop<FWrite, FSize>(
     conn: quinn::Connection,
     endpoint: quinn::Endpoint,
     mut send: SendStream,
     mut recv: RecvStream,
     mut input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut resize_rx: Option<mpsc::UnboundedReceiver<TerminalSize>>,
     mut write_out: FWrite,
     mut get_size: FSize,
 ) -> Result<i32, ClientError>
@@ -252,6 +276,7 @@ where
             }
         };
 
+        let poll_resize = resize_rx.is_none();
         tokio::select! {
             maybe_frame = s1_rx.recv() => {
                 let frame_res = match maybe_frame {
@@ -335,7 +360,36 @@ where
                     }
                 }
             }
-            _ = resize_tick.tick() => {
+            maybe_resize = async {
+                match resize_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match maybe_resize {
+                    Some(size) if Some(size) != last_size => {
+                        last_size = Some(size);
+                        ctrl_seq += 1;
+                        let msg = Stream1Message::Resize {
+                            ctrl_seq,
+                            cols: size.cols,
+                            rows: size.rows,
+                        };
+                        write_frame_async(&mut send, StreamId::Primary, &msg.encode()?).await?;
+                    }
+                    Some(_) => {}
+                    None => {
+                        resize_rx = None;
+                    }
+                }
+            }
+            _ = async {
+                if poll_resize {
+                    resize_tick.tick().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
                 let current = get_size();
                 if current.is_some() && current != last_size {
                     last_size = current;

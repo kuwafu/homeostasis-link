@@ -217,88 +217,21 @@ pub fn text_to_cf_unicodetext(text: &str) -> Result<Vec<u16>, ClipboardError> {
     })
 }
 
-/// Write UTF-8 text directly to the Windows clipboard as `CF_UNICODETEXT` (UTF-16LE + NUL)
-/// with `OpenClipboard` retries and correct `GlobalAlloc`/`GlobalFree` ownership semantics.
-#[cfg(windows)]
+/// Write UTF-8 text to the platform clipboard backend:
+/// - Windows: direct Win32 `CF_UNICODETEXT` (`UTF-16LE` + NUL) via `OpenClipboard` retries.
+/// - Unix: atomic standard OSC 52 passthrough sequence to stdout (no external `xclip`/`wl-copy`).
 pub fn write_clipboard_text(text: &str) -> Result<(), ClipboardError> {
-    use std::ptr;
-    use std::thread;
-    use std::time::Duration;
-
-    use windows_sys::Win32::Foundation::GlobalFree;
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-    };
-    use windows_sys::Win32::System::Memory::{
-        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
-    };
-
-    const CF_UNICODETEXT: u32 = 13;
-    const MAX_RETRIES: usize = 5;
-
-    let utf16 = text_to_cf_unicodetext(text)?;
-    let byte_len = utf16.len() * std::mem::size_of::<u16>();
-
-    unsafe {
-        let mut opened = false;
-        for attempt in 0..MAX_RETRIES {
-            if OpenClipboard(ptr::null_mut()) != 0 {
-                opened = true;
-                break;
-            }
-            if attempt + 1 < MAX_RETRIES {
-                thread::sleep(Duration::from_millis(10));
-            }
-        }
-        if !opened {
-            return Err(ClipboardError::PlatformWriteFailed(
-                "OpenClipboard failed after retries".to_string(),
-            ));
-        }
-
-        if EmptyClipboard() == 0 {
-            let _ = CloseClipboard();
-            return Err(ClipboardError::PlatformWriteFailed(
-                "EmptyClipboard failed".to_string(),
-            ));
-        }
-
-        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
-        if hmem.is_null() {
-            let _ = CloseClipboard();
-            return Err(ClipboardError::PlatformWriteFailed(
-                "GlobalAlloc failed".to_string(),
-            ));
-        }
-
-        let dst = GlobalLock(hmem);
-        if dst.is_null() {
-            let _ = GlobalFree(hmem);
-            let _ = CloseClipboard();
-            return Err(ClipboardError::PlatformWriteFailed(
-                "GlobalLock failed".to_string(),
-            ));
-        }
-
-        ptr::copy_nonoverlapping(utf16.as_ptr().cast::<u8>(), dst.cast::<u8>(), byte_len);
-        let _ = GlobalUnlock(hmem);
-
-        // On success, the OS takes ownership of `hmem`; ONLY call GlobalFree on failure.
-        if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
-            let _ = GlobalFree(hmem);
-            let _ = CloseClipboard();
-            return Err(ClipboardError::PlatformWriteFailed(
-                "SetClipboardData failed".to_string(),
-            ));
-        }
-
-        let _ = CloseClipboard();
-    }
-    Ok(())
+    crate::platform::write_clipboard_text(text)
 }
 
-/// Non-Windows no-op clipboard writer (builds cleanly on Linux; tests verify reassembly/encoding).
-#[cfg(not(windows))]
-pub fn write_clipboard_text(_text: &str) -> Result<(), ClipboardError> {
-    Ok(())
+/// Deliver a decoded Stream 2 clipboard payload via the active platform backend, sharing the
+/// serialized `write_out` sink on Unix so OSC 52 never interleaves with Stream 1 output.
+pub fn deliver_clipboard_output<FWrite>(
+    text: &str,
+    write_out: &mut FWrite,
+) -> Result<(), ClipboardError>
+where
+    FWrite: FnMut(&[u8]) -> std::io::Result<()>,
+{
+    crate::platform::deliver_clipboard_output(text, write_out)
 }

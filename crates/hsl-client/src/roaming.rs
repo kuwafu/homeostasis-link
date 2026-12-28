@@ -27,30 +27,7 @@ pub fn rebind_quic_endpoint(
     Ok(())
 }
 
-/// Disable Windows `WSAECONNRESET` notifications on unconnected UDP sockets
-/// via `SIO_UDP_CONNRESET`.
-#[cfg(windows)]
+/// Apply platform UDP socket reset suppression (`SIO_UDP_CONNRESET` on Windows; no-op on Unix).
 pub fn suppress_udp_connreset(socket: &UdpSocket) {
-    use std::os::windows::io::AsRawSocket;
-    use windows_sys::Win32::Networking::WinSock::{SIO_UDP_CONNRESET, WSAIoctl};
-
-    let raw = socket.as_raw_socket() as usize;
-    let mut enable: u32 = 0; // FALSE: suppress ICMP Port Unreachable -> WSAECONNRESET
-    let mut bytes_returned: u32 = 0;
-    unsafe {
-        let _ = WSAIoctl(
-            raw,
-            SIO_UDP_CONNRESET,
-            (&mut enable as *mut u32).cast(),
-            std::mem::size_of::<u32>() as u32,
-            std::ptr::null_mut(),
-            0,
-            &mut bytes_returned,
-            std::ptr::null_mut(),
-            None,
-        );
-    }
+    crate::platform::suppress_udp_connreset(socket);
 }
-
-#[cfg(not(windows))]
-pub fn suppress_udp_connreset(_socket: &UdpSocket) {}

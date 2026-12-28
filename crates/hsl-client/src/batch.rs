@@ -90,6 +90,14 @@ impl OutputBatcher {
         }
     }
 
+    /// Flush all complete UTF-8 bytes immediately while retaining any incomplete trailing sequence.
+    pub fn flush_utf8_now(&mut self, now: Instant) -> Option<Vec<u8>> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        self.drain_utf8_aligned(now)
+    }
+
     /// Flush all remaining bytes unconditionally (used on shutdown/exit).
     pub fn flush_all(&mut self, now: Instant) -> Option<Vec<u8>> {
         if self.buf.is_empty() {

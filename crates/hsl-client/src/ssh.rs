@@ -157,11 +157,7 @@ fn simple_glob_match(pat: &str, text: &str) -> bool {
 }
 
 fn user_home_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
-    #[cfg(not(windows))]
-    let home = std::env::var_os("HOME");
-    home.map(PathBuf::from)
+    crate::platform::user_home_dir()
 }
 
 /// Locate the user's default `~/.ssh/config` path.
@@ -193,7 +189,7 @@ pub fn parse_ssh_g_output(raw: &[u8]) -> ResolvedSshHost {
 }
 
 fn ssh_binary_name() -> &'static str {
-    if cfg!(windows) { "ssh.exe" } else { "ssh" }
+    crate::platform::ssh_binary_name()
 }
 
 /// Delegate SSH host config resolution to `ssh.exe -G <host>` (with recursive BOM check first).
@@ -292,24 +288,110 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Execute one SSH bootstrap command via `ssh.exe -T <host> hsl-server --bootstrap`.
+/// Remote server OS hint for SSH bootstrap invocation (`--remote-os auto|unix|windows`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RemoteOs {
+    /// Default: try `hsl-server --bootstrap` in 1 RTT; retry `hsl-server.exe --bootstrap` only
+    /// when stderr unmistakably indicates a Windows shell command-not-found error.
+    #[default]
+    Auto,
+    /// Force Unix invocation (`hsl-server --bootstrap`, 1 RTT, no fallback).
+    Unix,
+    /// Force Windows invocation (`hsl-server.exe --bootstrap`, works on both cmd.exe & PowerShell).
+    Windows,
+}
+
+impl std::str::FromStr for RemoteOs {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "unix" | "linux" => Ok(Self::Unix),
+            "windows" | "win" => Ok(Self::Windows),
+            other => Err(format!(
+                "invalid --remote-os '{other}' (expected auto, unix, or windows)"
+            )),
+        }
+    }
+}
+
+/// Build the remote bootstrap command argv (zero shell quoting/metacharacters so it works
+/// cleanly across POSIX sh/bash/zsh, Windows `cmd.exe`, and PowerShell).
+pub const fn bootstrap_remote_command(remote_os: RemoteOs) -> [&'static str; 2] {
+    match remote_os {
+        RemoteOs::Windows => ["hsl-server.exe", "--bootstrap"],
+        RemoteOs::Auto | RemoteOs::Unix => ["hsl-server", "--bootstrap"],
+    }
+}
+
+/// Detect stderr patterns indicating that a Windows OpenSSH remote shell (`cmd.exe` or PowerShell)
+/// failed to resolve bare `hsl-server` without `.exe`. Never matches standard Unix `command not found`.
+pub fn looks_like_windows_cmd_not_found(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("is not recognized as an internal or external command")
+        || lower.contains("is not recognized as the name of a cmdlet")
+        || lower.contains("commandnotfoundexception")
+        || stderr.contains("内部コマンドまたは外部コマンド")
+}
+
+/// Execute one SSH bootstrap command via `ssh -T <host> hsl-server --bootstrap` (`RemoteOs::Auto`).
 ///
 /// Waits for [`BOOTSTRAP_READY_MAGIC`] (skipping `.bashrc`/`motd` noise) under a bounded
 /// startup timeout while concurrently draining stderr (capped at [`MAX_SSH_STDERR_BYTES`])
 /// so large stderr output can never deadlock the 64 KiB OS pipe. Secrets are never placed on argv.
 pub fn run_ssh_bootstrap(host: &str, request_line: &str) -> Result<Vec<String>, ClientError> {
-    let (_resolved, lines) = run_ssh_bootstrap_with_host(host, request_line)?;
+    run_ssh_bootstrap_for_os(host, request_line, RemoteOs::Auto)
+}
+
+/// Execute one SSH bootstrap command with an explicit [`RemoteOs`] strategy.
+pub fn run_ssh_bootstrap_for_os(
+    host: &str,
+    request_line: &str,
+    remote_os: RemoteOs,
+) -> Result<Vec<String>, ClientError> {
+    let (_resolved, lines) = run_ssh_bootstrap_with_host_for_os(host, request_line, remote_os)?;
     Ok(lines)
 }
 
-/// Same as [`run_ssh_bootstrap`], but also returns the `ssh -G` resolved host metadata so
-/// callers can substitute an unspecified server address (`0.0.0.0` / `::`).
+/// Same as [`run_ssh_bootstrap`], returning `ssh -G` resolved host metadata (`RemoteOs::Auto`).
 pub fn run_ssh_bootstrap_with_host(
     host: &str,
     request_line: &str,
 ) -> Result<(ResolvedSshHost, Vec<String>), ClientError> {
-    let resolved = resolve_ssh_host(host)?;
+    run_ssh_bootstrap_with_host_for_os(host, request_line, RemoteOs::Auto)
+}
 
+/// Same as [`run_ssh_bootstrap_with_host`], with explicit [`RemoteOs`] selection.
+pub fn run_ssh_bootstrap_with_host_for_os(
+    host: &str,
+    request_line: &str,
+    remote_os: RemoteOs,
+) -> Result<(ResolvedSshHost, Vec<String>), ClientError> {
+    let resolved = resolve_ssh_host(host)?;
+    let primary_cmd = bootstrap_remote_command(remote_os);
+
+    match run_ssh_bootstrap_once(host, request_line, primary_cmd) {
+        Ok(lines) => Ok((resolved, lines)),
+        Err(ClientError::SshFailed(stderr))
+            if remote_os == RemoteOs::Auto && looks_like_windows_cmd_not_found(&stderr) =>
+        {
+            let lines = run_ssh_bootstrap_once(
+                host,
+                request_line,
+                bootstrap_remote_command(RemoteOs::Windows),
+            )?;
+            Ok((resolved, lines))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn run_ssh_bootstrap_once(
+    host: &str,
+    request_line: &str,
+    remote_cmd: [&str; 2],
+) -> Result<Vec<String>, ClientError> {
     let mut child = Command::new(ssh_binary_name())
         .args([
             "-T",
@@ -319,8 +401,8 @@ pub fn run_ssh_bootstrap_with_host(
             "ConnectTimeout=10",
             "--",
             host,
-            "hsl-server",
-            "--bootstrap",
+            remote_cmd[0],
+            remote_cmd[1],
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -395,7 +477,7 @@ pub fn run_ssh_bootstrap_with_host(
     if !status.success() && lines.is_empty() {
         return Err(ClientError::SshFailed(stderr_text));
     }
-    Ok((resolved, lines))
+    Ok(lines)
 }
 
 fn is_loopback_target(target: &str) -> bool {
