@@ -22,7 +22,7 @@ use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
     GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTUPINFOEXW,
+    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
     UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
@@ -538,6 +538,12 @@ fn spawn_with_conpty(hpc: HPCON, cmd_wide: &mut [u16]) -> Result<PROCESS_INFORMA
 
     let mut si: STARTUPINFOEXW = unsafe { mem::zeroed() };
     si.StartupInfo.cb = mem::size_of::<STARTUPINFOEXW>() as u32;
+    // Prevent Windows from duplicating the parent's redirected stdio pipes onto the child
+    // (which would bypass ConPTY when launched under a daemon or test runner).
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = ptr::null_mut();
+    si.StartupInfo.hStdOutput = ptr::null_mut();
+    si.StartupInfo.hStdError = ptr::null_mut();
     si.lpAttributeList = attr_list;
     let mut pi: PROCESS_INFORMATION = unsafe { mem::zeroed() };
 
