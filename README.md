@@ -1,7 +1,14 @@
 # hsl (Homeostasis Link)
 
 SSH は切断や IP 変更に弱く、Mosh はターミナル側のスクロールバックや大容量クリップボード転送を損ない、Eternal Terminal (ET) は TCP 固定で OSC 52 と描画が同一ストリームに混ざります。  
-**hsl (Homeostasis Link)** は、これらを同時に解決することを目指して Rust で開発しているリモートシェルです。Windows ネイティブ単体バイナリ（`hsl.exe`）から Linux 常駐デーモン（`hsl-server`）へ接続し、低遅延・切断耐性・ターミナル本来の操作感を両立します。
+**hsl (Homeostasis Link)** は、これらを同時に解決することを目指して Rust で開発しているリモートシェルです。クライアント（`hsl` / `hsl.exe`）およびサーバー常駐デーモン（`hsl-server` / `hsl-server.exe`）の両方が Windows と Unix/Linux に対応し、**`W→L` / `L→L` / `L→W` / `W→W` の全 4 経路**で低遅延・切断耐性・ターミナル本来の操作感を両立します。
+
+| 経路 | クライアント | サーバー | 検証状況 |
+|---|---|---|---|
+| `W→L` | Windows (`hsl.exe`) | Linux (`hsl-server`) | 実装・自動テスト済み（v0.1.0 以降継続検証中） |
+| `L→L` | Linux (`hsl`) | Linux (`hsl-server`) | 実装・Linux 実機テスト / CI 検証済み |
+| `L→W` | Linux (`hsl`) | Windows (`hsl-server.exe`) | 実装済み・Windows CI / 実機確認待ち |
+| `W→W` | Windows (`hsl.exe`) | Windows (`hsl-server.exe`) | 実装済み・Windows CI / 実機確認待ち |
 
 | 比較軸 | SSH | Mosh | Eternal Terminal (ET) | `hsl` (Homeostasis Link) |
 |---|---|---|---|---|
@@ -12,7 +19,7 @@ SSH は切断や IP 変更に弱く、Mosh はターミナル側のスクロー�
 | Windows ネイティブ体験 | `ssh.exe` 同梱 | WSL / Cygwin 等が一般的 | WSL 等が一般的 | 〇（`hsl.exe` 単体・`CP_UTF8` 保存/復元・`CF_UNICODETEXT` 直書込） |
 | テレメトリ / 既定待受 | なし / sshd 設定依存 | なし / UDP 高ポート範囲 | なし / TCP 2022 等 | テレメトリ完全ゼロ / 既定 `127.0.0.1:49222` |
 
-> **ステータス**: 初期開発版（`0.1.0`）。基本プロトコル・デーモン管理・再接続・TLS-TCP フォールバック・大容量 OSC 52 転送は実装および自動テスト（＋ Windows MSVC CI ビルド/テスト）済みですが、実機での長期運用・細部検証は継続中です。
+> **ステータス**: 初期開発版（`0.1.0`）。基本プロトコル・デーモン管理・再接続・TLS-TCP フォールバック・大容量 OSC 52 転送は実装および自動テスト済みです。`W→L` / `L→L` に加え、`hsl-server` の Windows バックエンド（ConPTY / Named Pipe / `LockFileEx` / Job Object）および `--remote-os` 分岐を実装済みですが、`L→W` / `W→W` の実機検証および長期運用検証はこれから実施する段階です。
 
 ## 主な特徴
 
@@ -41,8 +48,22 @@ SSH は切断や IP 変更に弱く、Mosh はターミナル側のスクロー�
 | クレート | 役割 |
 |---|---|
 | `hsl-proto` | フレーミング、バージョン交渉、Stream 1/2 メッセージ、TLS ピン検証、HMAC 証明、Base64 / OSC 52 デマルチプレクサ |
-| `hsl-client` | Windows / CLI クライアント（バイナリ名: `hsl` / `hsl.exe`） |
-| `hsl-server` | Linux 常駐デーモン & PTY 管理（バイナリ名: `hsl-server`） |
+| `hsl-client` | クロスプラットフォームクライアント（Windows: Win32 VT Raw + `CF_UNICODETEXT` 直書込 / Unix: `termios` + `SIGWINCH` + OSC 52 素通し、バイナリ名: `hsl` / `hsl.exe`） |
+| `hsl-server` | クロスプラットフォーム常駐デーモン & PTY 管理（Linux: `openpty` + Unix domain socket + `flock` / Windows: ConPTY + Named Pipe + `LockFileEx` + Job Object、バイナリ名: `hsl-server` / `hsl-server.exe`） |
+
+### 配布バイナリ（`.github/workflows/release.yml`）
+
+GitHub Releases に添付される成果物名は以下の 4 バイナリ + `SHA256SUMS.txt` です。
+
+| 成果物名 | 対象 OS / 役割 |
+|---|---|
+| `hsl-windows-x86_64.exe` | Windows クライアント（`hsl.exe` として配置） |
+| `hsl-server-windows-x86_64.exe` | Windows サーバー（`hsl-server.exe` として配置） |
+| `hsl-linux-x86_64` | Linux クライアント（`hsl` として配置） |
+| `hsl-server-linux-x86_64` | Linux サーバー（`hsl-server` として配置） |
+| `SHA256SUMS.txt` | 上記 4 バイナリの SHA-256 チェックサム |
+
+> **注意**: 現在の最新公開リリース（`v0.1.0`）には `hsl-server-windows-x86_64.exe` と `hsl-linux-x86_64` はまだ含まれていません（次回リリースから上記 4 バイナリ構成になります）。リリース前は GitHub Actions の Artifact（`hsl-windows-x86_64-msvc` / `hsl-linux-x86_64-gnu`）またはソースビルドを利用してください。
 
 ## Quick Start
 
@@ -80,30 +101,55 @@ hsl-server daemon --listen 0.0.0.0:49222
 
 状態ディレクトリは `~/.local/state/hsl/`（`0700`）に作成され、`daemon.lock` / `daemon.sock` / `daemon.log` を保持します。
 
-### 2. Windows クライアント側（`hsl.exe`）
+### 2. Windows サーバー側（`hsl-server.exe` / `L→W`・`W→W`）
 
-[GitHub Releases](https://github.com/kuwafu/homeostasis-link/releases/latest) から `hsl-windows-x86_64.exe` を取得し、`hsl.exe` として `PATH` の通ったフォルダへ配置します（必要なら同リリースの `SHA256SUMS.txt` で検証できます）。
+`hsl-server.exe` を `PATH` の通ったディレクトリ（例: `%LOCALAPPDATA%\hsl\bin`）へ配置します。OpenSSH Server（`sshd`）経由でリモートから `hsl` が起動します。
+
+- **既定シェル解決順**: `PATH` 上に `pwsh.exe` が見つかれば最優先、無ければ `powershell.exe` にフォールバックし、UTF-8（コードページ `65001`）で起動します。
+- **状態ディレクトリ・ログ**: `%LOCALAPPDATA%\hsl\`（未設定時は `%USERPROFILE%\.local\state\hsl\`）配下に `daemon.lock`（`LockFileEx`）・`daemon.log` を保持します。ローカル IPC は SDDL で保護された Named Pipe（`\\.\pipe\hsl-<USER_SID>-<hash>`）を使用します。
+- **デーモン起動モード**: `hsl-server.exe daemon` は `CREATE_BREAKAWAY_FROM_JOB` 付きでの切り離し起動を優先試行し、OpenSSH の Job 制約等で拒否された場合は `DETACHED_PROCESS | CREATE_NO_WINDOW` へフォールバックし、起動方式を `daemon.log` に記録します。
+
+外部ホスト（`L→W` 等）から接続する場合は、既定ポート `49222` の UDP（QUIC）および TCP（TLS フォールバック）をファイアウォールで許可してください（以下は管理者 PowerShell での設定例です）。
 
 ```powershell
-# GitHub Releases から直接ダウンロードする例
+# 例: Private プロファイルで UDP/TCP 49222 の受信を許可（環境に応じて RemoteAddress / Profile を制限してください）
+New-NetFirewallRule -DisplayName "hsl-server (UDP 49222)" -Direction Inbound -Protocol UDP -LocalPort 49222 -Action Allow -Profile Private
+New-NetFirewallRule -DisplayName "hsl-server (TCP 49222)" -Direction Inbound -Protocol TCP -LocalPort 49222 -Action Allow -Profile Private
+```
+
+### 3. クライアント側（Windows `hsl.exe` / Linux `hsl`）
+
+Windows では `hsl.exe` を、Linux では `hsl` を `PATH` の通ったフォルダへ配置します。
+
+```powershell
+# Windows: GitHub Releases から hsl.exe を配置する例
 New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\hsl\bin" | Out-Null
 Invoke-WebRequest `
   -Uri "https://github.com/kuwafu/homeostasis-link/releases/latest/download/hsl-windows-x86_64.exe" `
   -OutFile "$env:LOCALAPPDATA\hsl\bin\hsl.exe"
 ```
 
-ソースから Windows MSVC 環境で直接ビルドすることもできます。
-
-```powershell
+```bash
+# Linux: ソースから hsl クライアントをビルドする例
 cargo build --release -p hsl-client
-# 出力先: target\release\hsl.exe
+install -m 0755 target/release/hsl ~/.local/bin/hsl
 ```
 
-`ssh.exe` で接続できるホスト名（`~/.ssh/config` のエイリアス含む）を指定して起動します。
+ソースから Windows MSVC 環境でクライアント・サーバーを直接ビルドすることもできます。
 
 ```powershell
-# 新規セッションを開始
+cargo build --release -p hsl-client -p hsl-server
+# 出力先: target\release\hsl.exe, target\release\hsl-server.exe
+```
+
+`ssh` / `ssh.exe` で接続できるホスト名（`~/.ssh/config` のエイリアス含む）を指定して起動します。
+
+```powershell
+# 新規セッションを開始（既定: --remote-os auto）
 hsl <host>
+
+# リモート OS を明示してブートストラップする場合（auto | unix | windows）
+hsl <host> --remote-os windows
 
 # セッション一覧 / 終了
 hsl <host> --list
@@ -120,9 +166,13 @@ hsl <host> --attach <SESSION_ID> --force
 
 ### `hsl`（クライアント）
 
-- `hsl <host> [--attach <ID>] [--force|-d]`
-- `hsl <host> --list`
-- `hsl <host> --kill <ID>`
+- `hsl <host> [--attach <ID>] [--force|-d] [--remote-os auto|unix|windows]`
+  - `--remote-os`: SSH ブートストラップ時のリモート実行ファイル解決戦略。
+    - `auto`（既定）: まず `hsl-server --bootstrap` を試行し（Unix では 1 RTT のまま）、stderr が Windows `cmd.exe` / PowerShell のコマンド未検出エラーに一致した場合のみ `hsl-server.exe --bootstrap` を 1 回リトライします。
+    - `unix`（`linux` 別名）: 常に `hsl-server --bootstrap` を呼び出します。
+    - `windows`（`win` 別名）: 最初から `hsl-server.exe --bootstrap` を呼び出します。
+- `hsl <host> --list [--remote-os auto|unix|windows]`
+- `hsl <host> --kill <ID> [--remote-os auto|unix|windows]`
 - `hsl --addr <ADDR:PORT> --pin <SHA256_HEX>`（SSH / 認証なしの手動接続モード）
 
 ### `hsl-server`（サーバー）
@@ -163,7 +213,7 @@ hsl-server daemon --listen <INTERFACE_IP>:49222
 - **既定待受はループバック（`127.0.0.1:49222`）**: 明示的に `--listen` を指定しない限り外部インターフェースへ公開しません。`0.0.0.0` 等で待受する場合は、ファイアウォール（`firewalld` 等）や VPN（Tailscale 等）で UDP/TCP `49222` の到達元を制限してください。
 - **同時セッション上限**: 1 デーモンあたり最大 16 セッション（未接続のまま自然終了した PTY セッションは自動回収されますが、生存中のセッションは TTL で自動消去されません）。
 - **未実装 / 対象外**: ポート転送（`-L` / `-R`）、適応型ローカルエコー（`--predict`）、ANSI 剥離コピー、OSC 133 連携、BOM 自動除去などは [SPEC.md](SPEC.md) の方針により実装していません。
-- **クロスプラットフォーム**: サーバー（`hsl-server`）は Unix / Linux 向けです。クライアント（`hsl.exe`）の Win32 API 固有処理（VT Raw / クリップボード直書込 / `SIO_UDP_CONNRESET`）は Windows ビルド・実機でのみ動作します。
+- **クロスプラットフォーム**: クライアント（`hsl` / `hsl.exe`）およびサーバー（`hsl-server` / `hsl-server.exe`）の双方で Unix/Linux と Windows バックエンドを分離実装しています。Win32 固有処理（ConPTY、Named Pipe、`LockFileEx`、Job Object、VT Raw、クリップボード直書込、`SIO_UDP_CONNRESET`）は Windows ビルド・実機でのみ動作します。
 
 ## 開発・検証コマンド
 

@@ -1,0 +1,51 @@
+name: Linux CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable (Linux)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Clippy workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+      - name: Verify ring is absent from dependency graph
+        run: |
+          if cargo tree -i ring 2>/dev/null | grep -q "ring "; then
+            echo "ERROR: ring dependency detected"
+            exit 1
+          fi
+
+      - name: Build release binaries (hsl + hsl-server)
+        run: cargo build --release -p hsl-client -p hsl-server
+
+      - name: Upload Linux binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: hsl-linux-x86_64-gnu
+          path: |
+            target/release/hsl
+            target/release/hsl-server
+          if-no-files-found: error
