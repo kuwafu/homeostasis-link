@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use thiserror::Error;
 
 /// Errors produced by `hsl-server`.
@@ -56,4 +58,7 @@ pub enum ServerError {
 
     #[error("invalid server state: {0}")]
     InvalidState(&'static str),
+
+    #[error("invalid server config '{path}': {message}", path = path.display())]
+    Config { path: PathBuf, message: String },
 }

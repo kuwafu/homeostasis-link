@@ -1,0 +1,31 @@
+# Homeostasis Link (hsl-server) systemd --user unit template
+#
+# Recommended setup:
+#   1. Persist your bind address in ~/.config/hsl/server.conf (UTF-8 without BOM):
+#        listen = <INTERFACE_IP>:49222
+#      (Alternatively, append `--listen <INTERFACE_IP>:49222` to ExecStart below.)
+#   2. Copy this template to ~/.config/systemd/user/hsl-server.service
+#   3. Enable linger so the daemon survives logout and starts at boot:
+#        loginctl enable-linger "$USER"
+#   4. Reload and enable the user service:
+#        systemctl --user daemon-reload
+#        systemctl --user enable --now hsl-server.service
+
+[Unit]
+Description=Homeostasis Link (hsl-server) per-user daemon
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# `--foreground` keeps the daemon in the foreground without forking so systemd tracks the PID directly.
+# `--retry-bind` retries EADDRNOTAVAIL for late-arriving interfaces (e.g. tailscale0); combined with
+# Restart=on-failure, the daemon recovers cleanly even if the interface appears after boot.
+ExecStart=%h/.local/bin/hsl-server daemon --foreground --retry-bind
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=10s
+
+[Install]
+WantedBy=default.target

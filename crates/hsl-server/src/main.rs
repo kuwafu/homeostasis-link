@@ -7,17 +7,17 @@ use hsl_server::quic::{DEFAULT_LISTEN_PORT, build_quinn_server_config, handle_co
 enum CommandMode {
     /// Phase 1 manual single-process listener (`hsl-server [--listen <ADDR>]`).
     Manual {
-        listen: SocketAddr,
+        listen: Option<SocketAddr>,
     },
     /// Phase 2 background daemon (`hsl-server daemon [--listen <ADDR>] [--foreground] [--retry-bind]`).
     Daemon {
-        listen: SocketAddr,
+        listen: Option<SocketAddr>,
         foreground: bool,
         retry_bind: bool,
     },
     /// SSH bootstrap bridge (`hsl-server --bootstrap [--listen <ADDR>] [--retry-bind]`).
     Bootstrap {
-        listen: SocketAddr,
+        listen: Option<SocketAddr>,
         retry_bind: bool,
     },
     /// Local admin CLI via `daemon.sock`.
@@ -34,7 +34,6 @@ enum CommandMode {
 
 fn parse_args() -> Result<CommandMode, String> {
     let mut args = env::args().skip(1).peekable();
-    let default_addr = || format!("127.0.0.1:{DEFAULT_LISTEN_PORT}");
 
     let mut is_daemon = false;
     let mut is_bootstrap = false;
@@ -96,32 +95,23 @@ fn parse_args() -> Result<CommandMode, String> {
         }
     }
 
-    let parse_addr = |raw: Option<String>| -> Result<SocketAddr, String> {
-        let s = raw.unwrap_or_else(default_addr);
-        s.parse::<SocketAddr>()
-            .map_err(|e| format!("invalid --listen address '{s}': {e}"))
+    let parse_opt_addr = |raw: Option<String>| -> Result<Option<SocketAddr>, String> {
+        raw.map(|s| {
+            s.parse::<SocketAddr>()
+                .map_err(|e| format!("invalid --listen address '{s}': {e}"))
+        })
+        .transpose()
     };
 
     if is_daemon {
         Ok(CommandMode::Daemon {
-            listen: parse_addr(listen_raw)?,
+            listen: parse_opt_addr(listen_raw)?,
             foreground,
             retry_bind,
         })
     } else if is_bootstrap {
-        let explicit = listen_raw
-            .map(|s| {
-                s.parse::<SocketAddr>()
-                    .map_err(|e| format!("invalid --listen address '{s}': {e}"))
-            })
-            .transpose()?;
-        let ssh_conn = env::var("SSH_CONNECTION").ok();
         Ok(CommandMode::Bootstrap {
-            listen: hsl_server::daemon::resolve_bootstrap_listen_addr(
-                explicit,
-                DEFAULT_LISTEN_PORT,
-                ssh_conn.as_deref(),
-            ),
+            listen: parse_opt_addr(listen_raw)?,
             retry_bind,
         })
     } else if list {
@@ -134,7 +124,7 @@ fn parse_args() -> Result<CommandMode, String> {
         Ok(CommandMode::Attach { session_id, force })
     } else {
         Ok(CommandMode::Manual {
-            listen: parse_addr(listen_raw)?,
+            listen: parse_opt_addr(listen_raw)?,
         })
     }
 }
@@ -155,12 +145,15 @@ fn main() {
 }
 
 fn dispatch(mode: CommandMode) -> Result<(), hsl_server::ServerError> {
+    use hsl_server::config::{load_default_server_config, resolve_listen_addr};
     use hsl_server::daemon::{prepare_detached_daemon, run_bootstrap, run_daemon};
     use hsl_server::ipc::{IpcRequest, IpcResponse, send_ipc_request};
     use hsl_server::state::{DaemonLock, StatePaths, cleanup_stale_sock};
 
     match mode {
         CommandMode::Manual { listen } => {
+            let cfg = load_default_server_config()?;
+            let listen = resolve_listen_addr(listen, cfg.listen, false, DEFAULT_LISTEN_PORT, None);
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
@@ -171,6 +164,8 @@ fn dispatch(mode: CommandMode) -> Result<(), hsl_server::ServerError> {
             foreground,
             retry_bind,
         } => {
+            let cfg = load_default_server_config()?;
+            let listen = resolve_listen_addr(listen, cfg.listen, false, DEFAULT_LISTEN_PORT, None);
             let paths = StatePaths::default_user()?;
             let lock = if foreground {
                 let l = DaemonLock::acquire(&paths)?;
@@ -186,6 +181,15 @@ fn dispatch(mode: CommandMode) -> Result<(), hsl_server::ServerError> {
             rt.block_on(run_daemon(paths, lock, listen, retry_bind))
         }
         CommandMode::Bootstrap { listen, retry_bind } => {
+            let cfg = load_default_server_config()?;
+            let ssh_conn = env::var("SSH_CONNECTION").ok();
+            let listen = resolve_listen_addr(
+                listen,
+                cfg.listen,
+                true,
+                DEFAULT_LISTEN_PORT,
+                ssh_conn.as_deref(),
+            );
             let paths = StatePaths::default_user()?;
             run_bootstrap(&paths, listen, retry_bind)
         }

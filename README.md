@@ -5,10 +5,10 @@ SSH は切断や IP 変更に弱く、Mosh はターミナル側のスクロー�
 
 | 経路 | クライアント | サーバー | 検証状況 |
 |---|---|---|---|
-| `W→L` | Windows (`hsl.exe`) | Linux (`hsl-server`) | 実装・自動テスト済み（v0.1.0 以降継続検証中） |
-| `L→L` | Linux (`hsl`) | Linux (`hsl-server`) | 実装・Linux 実機テスト / CI 検証済み |
-| `L→W` | Linux (`hsl`) | Windows (`hsl-server.exe`) | 実装済み・Windows CI / 実機確認待ち |
-| `W→W` | Windows (`hsl.exe`) | Windows (`hsl-server.exe`) | 実装済み・Windows CI / 実機確認待ち |
+| `W→L` | Windows (`hsl.exe`) | Linux (`hsl-server`) | Linux / Windows CI 通過、実機接続・日本語入出力確認済み（`--bootstrap` の Tailscale SSH `SSH_CONNECTION` 渡し有無は再起動後に確認待ち） |
+| `L→L` | Linux (`hsl`) | Linux (`hsl-server`) | Linux CI・実機テスト確認済み |
+| `L→W` | Linux (`hsl`) | Windows (`hsl-server.exe`) | Linux / Windows CI 通過（`sshd` 経由 `CREATE_BREAKAWAY_FROM_JOB`・ファイアウォール含む実機確認待ち） |
+| `W→W` | Windows (`hsl.exe`) | Windows (`hsl-server.exe`) | Windows CI 通過（`exit 42` ConPTY EOF 回帰テスト含む）、Windows 11 実機で接続・日本語入出力（`chcp 932`）・リサイズ・`Ctrl+C` を確認済み（修正後の `exit 42` 再テスト確認待ち） |
 
 | 比較軸 | SSH | Mosh | Eternal Terminal (ET) | `hsl` (Homeostasis Link) |
 |---|---|---|---|---|
@@ -19,7 +19,7 @@ SSH は切断や IP 変更に弱く、Mosh はターミナル側のスクロー�
 | Windows ネイティブ体験 | `ssh.exe` 同梱 | WSL / Cygwin 等が一般的 | WSL 等が一般的 | 〇（`hsl.exe` 単体・`CP_UTF8` 保存/復元・`CF_UNICODETEXT` 直書込） |
 | テレメトリ / 既定待受 | なし / sshd 設定依存 | なし / UDP 高ポート範囲 | なし / TCP 2022 等 | テレメトリ完全ゼロ / 既定 `127.0.0.1:49222` |
 
-> **ステータス**: 初期開発版（`0.1.0`）。基本プロトコル・デーモン管理・再接続・TLS-TCP フォールバック・大容量 OSC 52 転送は実装および自動テスト済みです。`W→L` / `L→L` に加え、`hsl-server` の Windows バックエンド（ConPTY / Named Pipe / `LockFileEx` / Job Object）および `--remote-os` 分岐を実装済みですが、`L→W` / `W→W` の実機検証および長期運用検証はこれから実施する段階です。
+> **ステータス**: 初期開発版（`0.2.0`）。基本プロトコル・デーモン管理・再接続・TLS-TCP フォールバック・大容量 OSC 52 転送・Windows バックエンド（ConPTY / Named Pipe / `LockFileEx` / Job Object）・`server.conf` 永続化・自動起動テンプレートは実装および Linux / Windows CI 通過済みです。Windows 11 実機での `exit 42` 再テスト、`L→W` の `sshd` 経由 `CREATE_BREAKAWAY_FROM_JOB`・ファイアウォール、および Tailscale SSH の `SSH_CONNECTION` 渡し有無はリリース後の実機確認待ちです。
 
 ## 主な特徴
 
@@ -63,7 +63,7 @@ GitHub Releases に添付される成果物名は以下の 4 バイナリ + `SHA
 | `hsl-server-linux-x86_64` | Linux サーバー（`hsl-server` として配置） |
 | `SHA256SUMS.txt` | 上記 4 バイナリの SHA-256 チェックサム |
 
-> **注意**: 現在の最新公開リリース（`v0.1.0`）には `hsl-server-windows-x86_64.exe` と `hsl-linux-x86_64` はまだ含まれていません（次回リリースから上記 4 バイナリ構成になります）。リリース前は GitHub Actions の Artifact（`hsl-windows-x86_64-msvc` / `hsl-linux-x86_64-gnu`）またはソースビルドを利用してください。
+> **チェックサム検証**: ダウンロード後は `SHA256SUMS.txt` で照合してください（Linux: `sha256sum -c --ignore-missing SHA256SUMS.txt`、Windows PowerShell: `Get-FileHash .\hsl-windows-x86_64.exe -Algorithm SHA256` と `SHA256SUMS.txt` の一致を確認）。
 
 ## Quick Start
 
@@ -100,6 +100,61 @@ hsl-server daemon --listen 0.0.0.0:49222
 ```
 
 状態ディレクトリは `~/.local/state/hsl/`（`0700`）に作成され、`daemon.lock` / `daemon.sock` / `daemon.log` を保持します。
+
+### サーバー設定永続化（`server.conf`）と再起動耐性（自動起動）
+
+#### 1. `server.conf` の配置と優先順位
+
+`hsl-server` は起動時に任意の per-user 設定ファイル `server.conf`（UTF-8・BOM なし、`key = value` 形式）を読み込みます。
+
+- **既定パス**
+  - Linux / Unix: `$XDG_CONFIG_HOME/hsl/server.conf`（未設定・空なら `$HOME/.config/hsl/server.conf`）
+  - Windows: `%LOCALAPPDATA%\hsl\server.conf`
+- **書式**（空行・`#` コメント行・前後空白・CRLF を許容）
+  ```ini
+  # リモート接続用インターフェース IP に限定して待受（例）
+  listen = <INTERFACE_IP>:49222
+  ```
+- **異常系**: ファイルが存在しない場合は無視して既定動作へ進みます。ファイルが存在し、BOM・不正書式・未知キー・重複キー・不正な `SocketAddr` が含まれる場合は、パスと行番号・理由付きのエラーで停止します。
+- **待受アドレス解決の優先順位**:
+  1. 明示 CLI `--listen <ADDR:PORT>`
+  2. `server.conf` の `listen = <ADDR:PORT>`
+  3. （`--bootstrap` 時のみ）`SSH_CONNECTION` のサーバー側単一インターフェース IP（ループバック・未指定・マルチキャスト・リンクローカル IPv6 を除外）
+  4. 既定値 `127.0.0.1:49222`（意図せぬ `0.0.0.0` 自動公開を防止）
+
+#### 2. Linux: `systemd --user` による自動起動（[hsl-server.service](contrib/systemd/hsl-server.service)）
+
+`hsl-server daemon --foreground --retry-bind` はフォークせずフォアグラウンド常駐するため、`Type=simple` で管理できます。`Restart=on-failure`・`RestartSec=5s`・`StartLimitIntervalSec=0` により、再起動直後に `tailscale0` 等のインターフェースが未準備でも自動復旧します。
+
+```bash
+mkdir -p ~/.config/hsl ~/.config/systemd/user
+printf 'listen = <INTERFACE_IP>:49222\n' > ~/.config/hsl/server.conf
+cp contrib/systemd/hsl-server.service ~/.config/systemd/user/hsl-server.service
+loginctl enable-linger "$USER"
+systemctl --user daemon-reload
+systemctl --user enable --now hsl-server.service
+```
+
+#### 3. Windows: タスクスケジューラによる自動起動（[install-hsl-server-task.ps1](contrib/windows/install-hsl-server-task.ps1)）
+
+既定は管理者権限不要のカレントユーザー・ログオン時トリガー（`AtLogOn`）で、`hsl-server.exe daemon --retry-bind`（フォークせずコンソール切離し常駐・障害時自動再起動）を登録します。
+
+```powershell
+# 1. 待受アドレスを永続化（任意。未作成時は 127.0.0.1:49222）
+New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\hsl" | Out-Null
+Set-Content -Path "$env:LOCALAPPDATA\hsl\server.conf" -Value "listen = <INTERFACE_IP>:49222" -Encoding Ascii
+
+# 2. ログオン時自動起動タスクを登録（既定バイナリ: %LOCALAPPDATA%\hsl\bin\hsl-server.exe）
+.\contrib\windows\install-hsl-server-task.ps1
+
+# オプション例:
+#   別パスや明示 --listen を指定する場合:
+#     .\contrib\windows\install-hsl-server-task.ps1 -BinaryPath "C:\path\to\hsl-server.exe" -Listen "<INTERFACE_IP>:49222"
+#   システム起動時（ログオン前）に起動する場合（管理者 PowerShell 必須）:
+#     .\contrib\windows\install-hsl-server-task.ps1 -AtStartup
+#   登録解除する場合:
+#     .\contrib\windows\install-hsl-server-task.ps1 -Uninstall
+```
 
 ### 2. Windows サーバー側（`hsl-server.exe` / `L→W`・`W→W`）
 
@@ -193,7 +248,7 @@ hsl <host> --attach <SESSION_ID> --force
 
 ### `127.0.0.1` 既定待受で接続できない / `os error 10049`
 
-- `hsl-server` / `hsl-server daemon` の既定待受は **`127.0.0.1:49222`** のため、手動起動で外部ホストから接続する際は `--listen <INTERFACE_IP>:49222` または `--listen 0.0.0.0:49222` を指定してください。一方、`hsl-server --bootstrap` が `--listen` 未指定かつリモート SSH 経由（`SSH_CONNECTION` に非ループバック・非リンクローカル IPv6 の単一サーバー IP が設定されている場合）でデーモンを新規起動するときは、`0.0.0.0` ではなくその単一インターフェース IP（`<SSH_SERVER_IP>:49222`）で待受します。既に稼働中のデーモンが `127.0.0.1` / `::1` をリモート接続に対して返した場合、`hsl` は Windows 自身のループバックへ誤接続しないよう案内を出して停止します。
+- `hsl-server` / `hsl-server daemon` の既定待受は **`127.0.0.1:49222`** のため、外部ホストから接続する際は `server.conf`（`listen = <INTERFACE_IP>:49222`）または `--listen <INTERFACE_IP>:49222` / `--listen 0.0.0.0:49222` を設定してください。一方、`hsl-server --bootstrap` が `--listen`・`server.conf` ともに未指定かつリモート SSH 経由（`SSH_CONNECTION` に非ループバック・非リンクローカル IPv6 の単一サーバー IP が設定されている場合）でデーモンを新規起動するときは、`0.0.0.0` ではなくその単一インターフェース IP（`<SSH_SERVER_IP>:49222`）で待受します。既に稼働中のデーモンが `127.0.0.1` / `::1` をリモート接続に対して返した場合、`hsl` は Windows 自身のループバックへ誤接続しないよう案内を出して停止します。
 - サーバーを `0.0.0.0:49222` / `[::]:49222` で起動した場合、サーバー側では `SSH_CONNECTION` のサーバー側 IP を優先返却し、取得できない場合でもクライアント側が `ssh -G` の `hostname`（無ければ `<host>`）を解決した IP に差し替えます。クライアントは未指定アドレス（`0.0.0.0` / `::`）への直接 `connect()` を拒否します（Windows Winsock の `os error 10049` 防止）。
 - 起動直後にインターフェース（例: `tailscale0`）のアドレスが未準備の場合は `--retry-bind` を付けてください。
 
@@ -210,7 +265,7 @@ hsl-server daemon --listen <INTERFACE_IP>:49222
 
 ## セキュリティ方針・既知の制限
 
-- **既定待受はループバック（`127.0.0.1:49222`）**: `hsl-server` / `hsl-server daemon` は明示的に `--listen` を指定しない限り外部インターフェースへ公開しません。`hsl-server --bootstrap`（`--listen` 未指定）がリモート SSH から新規起動する場合も `0.0.0.0` へは公開せず、`SSH_CONNECTION` のサーバー側単一インターフェース IP に限定して待受します（取得不可・ループバック・未指定・リンクローカル IPv6 の場合は `127.0.0.1:49222`）。`0.0.0.0` 等で待受する場合は、ファイアウォール（`firewalld` 等）や VPN（Tailscale 等）で UDP/TCP `49222` の到達元を制限してください。
+- **既定待受はループバック（`127.0.0.1:49222`）**: `hsl-server` / `hsl-server daemon` は明示的に `--listen` または `server.conf` の `listen` を設定しない限り外部インターフェースへ公開しません。`hsl-server --bootstrap`（`--listen`・`server.conf` 未指定）がリモート SSH から新規起動する場合も `0.0.0.0` へは公開せず、`SSH_CONNECTION` のサーバー側単一インターフェース IP に限定して待受します（取得不可・ループバック・未指定・リンクローカル IPv6 の場合は `127.0.0.1:49222`）。`0.0.0.0` 等で待受する場合は、ファイアウォール（`firewalld` 等）や VPN（Tailscale 等）で UDP/TCP `49222` の到達元を制限してください。
 - **同時セッション上限**: 1 デーモンあたり最大 16 セッション（未接続のまま自然終了した PTY セッションは自動回収されますが、生存中のセッションは TTL で自動消去されません）。
 - **未実装 / 対象外**: ポート転送（`-L` / `-R`）、適応型ローカルエコー（`--predict`）、ANSI 剥離コピー、OSC 133 連携、BOM 自動除去などは [SPEC.md](SPEC.md) の方針により実装していません。
 - **クロスプラットフォーム**: クライアント（`hsl` / `hsl.exe`）およびサーバー（`hsl-server` / `hsl-server.exe`）の双方で Unix/Linux と Windows バックエンドを分離実装しています。Win32 固有処理（ConPTY、Named Pipe、`LockFileEx`、Job Object、VT Raw、クリップボード直書込、`SIO_UDP_CONNRESET`）は Windows ビルド・実機でのみ動作します。
