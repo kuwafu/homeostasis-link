@@ -145,15 +145,21 @@ fn main() {
 }
 
 fn dispatch(mode: CommandMode) -> Result<(), hsl_server::ServerError> {
-    use hsl_server::config::{load_default_server_config, resolve_listen_addr};
+    use hsl_server::config::{default_config_path, load_and_resolve_listen_addr};
     use hsl_server::daemon::{prepare_detached_daemon, run_bootstrap, run_daemon};
     use hsl_server::ipc::{IpcRequest, IpcResponse, send_ipc_request};
     use hsl_server::state::{DaemonLock, StatePaths, cleanup_stale_sock};
 
     match mode {
         CommandMode::Manual { listen } => {
-            let cfg = load_default_server_config()?;
-            let listen = resolve_listen_addr(listen, cfg.listen, false, DEFAULT_LISTEN_PORT, None);
+            let conf_path = default_config_path();
+            let listen = load_and_resolve_listen_addr(
+                listen,
+                conf_path.as_deref(),
+                false,
+                DEFAULT_LISTEN_PORT,
+                None,
+            )?;
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
@@ -164,8 +170,14 @@ fn dispatch(mode: CommandMode) -> Result<(), hsl_server::ServerError> {
             foreground,
             retry_bind,
         } => {
-            let cfg = load_default_server_config()?;
-            let listen = resolve_listen_addr(listen, cfg.listen, false, DEFAULT_LISTEN_PORT, None);
+            let conf_path = default_config_path();
+            let listen = load_and_resolve_listen_addr(
+                listen,
+                conf_path.as_deref(),
+                false,
+                DEFAULT_LISTEN_PORT,
+                None,
+            )?;
             let paths = StatePaths::default_user()?;
             let lock = if foreground {
                 let l = DaemonLock::acquire(&paths)?;
@@ -181,15 +193,15 @@ fn dispatch(mode: CommandMode) -> Result<(), hsl_server::ServerError> {
             rt.block_on(run_daemon(paths, lock, listen, retry_bind))
         }
         CommandMode::Bootstrap { listen, retry_bind } => {
-            let cfg = load_default_server_config()?;
+            let conf_path = default_config_path();
             let ssh_conn = env::var("SSH_CONNECTION").ok();
-            let listen = resolve_listen_addr(
+            let listen = load_and_resolve_listen_addr(
                 listen,
-                cfg.listen,
+                conf_path.as_deref(),
                 true,
                 DEFAULT_LISTEN_PORT,
                 ssh_conn.as_deref(),
-            );
+            )?;
             let paths = StatePaths::default_user()?;
             run_bootstrap(&paths, listen, retry_bind)
         }

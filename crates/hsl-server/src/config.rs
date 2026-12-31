@@ -126,6 +126,35 @@ pub fn load_default_server_config() -> Result<ServerConfig, ServerError> {
     }
 }
 
+/// Resolve the effective listen address, loading `server.conf` only when `--listen` is omitted.
+///
+/// - When `explicit_listen` is `Some(addr)`, `server.conf` is NOT read so operators can override
+///   or troubleshoot a broken/unreadable config file without being blocked.
+/// - When `explicit_listen` is `None`, `config_path` (if `Some`) is loaded via [`load_server_config`]
+///   and any syntax/permission error is surfaced verbatim.
+pub fn load_and_resolve_listen_addr(
+    explicit_listen: Option<SocketAddr>,
+    config_path: Option<&Path>,
+    is_bootstrap: bool,
+    default_port: u16,
+    ssh_connection: Option<&str>,
+) -> Result<SocketAddr, ServerError> {
+    if let Some(addr) = explicit_listen {
+        return Ok(addr);
+    }
+    let cfg = match config_path {
+        Some(path) => load_server_config(path)?,
+        None => ServerConfig::default(),
+    };
+    Ok(resolve_listen_addr(
+        None,
+        cfg.listen,
+        is_bootstrap,
+        default_port,
+        ssh_connection,
+    ))
+}
+
 /// Resolve the server listen address with strict precedence:
 /// 1. Explicit CLI `--listen <addr>`
 /// 2. Persistent `server.conf` `listen = <addr>`
@@ -328,5 +357,39 @@ mod tests {
             resolve_listen_addr(None, None, false, 49222, None),
             loopback
         );
+    }
+
+    #[test]
+    fn explicit_listen_skips_broken_server_conf_while_omitted_surfaces_error() {
+        let bad = unique_temp_path("broken-override");
+        fs::write(&bad, "unknown_key = garbage\n").unwrap();
+
+        let cli: SocketAddr = "127.0.0.1:49223".parse().unwrap();
+        // Explicit --listen must succeed without touching broken/unreadable server.conf.
+        assert_eq!(
+            load_and_resolve_listen_addr(Some(cli), Some(&bad), false, 49222, None)
+                .expect("explicit --listen should bypass broken server.conf"),
+            cli
+        );
+        assert_eq!(
+            load_and_resolve_listen_addr(
+                Some(cli),
+                Some(&bad),
+                true,
+                49222,
+                Some("100.64.0.1 55555 100.64.0.2 22")
+            )
+            .expect("explicit --listen should bypass broken server.conf in bootstrap mode"),
+            cli
+        );
+
+        // Without --listen, broken server.conf must still fail clearly (never silently ignored).
+        let err = load_and_resolve_listen_addr(None, Some(&bad), false, 49222, None).unwrap_err();
+        assert!(
+            err.to_string().contains("line 1") && err.to_string().contains("unknown config key"),
+            "got: {err}"
+        );
+
+        let _ = fs::remove_file(&bad);
     }
 }

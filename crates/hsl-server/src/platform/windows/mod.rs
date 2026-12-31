@@ -167,10 +167,19 @@ pub(crate) fn current_user_sid_string() -> Result<String, ServerError> {
     Ok(sid_string)
 }
 
-/// Protected DACL blocking inheritance, granting full access strictly to SYSTEM and current user.
+/// Protected DACL blocking inheritance, granting full access strictly to SYSTEM and current user
+/// (for non-container objects such as Named Pipes and individual files).
 pub(crate) fn user_only_sddl() -> Result<String, ServerError> {
     let sid = current_user_sid_string()?;
     Ok(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"))
+}
+
+/// Protected directory DACL blocking parent inheritance while granting inheritable
+/// (`OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE` = `OICI`) full access strictly to SYSTEM and
+/// current user so child files and subdirectories never lose access on `SetNamedSecurityInfoW`.
+pub(crate) fn user_only_dir_sddl() -> Result<String, ServerError> {
+    let sid = current_user_sid_string()?;
+    Ok(format!("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;{sid})"))
 }
 
 pub(crate) fn new_overlapped_event() -> io::Result<(OVERLAPPED, OwnedHandle)> {

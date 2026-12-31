@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io;
 use std::mem;
@@ -33,17 +34,21 @@ use windows_sys::Win32::System::Threading::{
 use crate::error::ServerError;
 use crate::platform::DaemonLockBackend;
 use crate::platform::windows::{
-    OwnedHandle, OwnedSd, last_win32_error_code, to_wide_nul, user_only_sddl,
+    OwnedHandle, OwnedSd, last_win32_error_code, to_wide_nul, user_only_dir_sddl, user_only_sddl,
 };
 use crate::state::RotatingLogger;
 
-/// Resolve the default Windows per-user state directory (`%LOCALAPPDATA%\hsl`,
-/// falling back to `%USERPROFILE%\.local\state\hsl`).
-pub fn default_state_dir() -> Result<PathBuf, ServerError> {
-    if let Some(local) = env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
-        return Ok(PathBuf::from(local).join("hsl"));
+/// Pure helper resolving the Windows runtime state directory from environment values:
+/// `%LOCALAPPDATA%\hsl\state` (isolated from `%LOCALAPPDATA%\hsl` where `bin\`, `server.conf`,
+/// and helper scripts live), falling back to `%USERPROFILE%\.local\state\hsl`.
+pub fn default_state_dir_from_env(
+    local_app_data: Option<&OsStr>,
+    user_profile: Option<&OsStr>,
+) -> Result<PathBuf, ServerError> {
+    if let Some(local) = local_app_data.filter(|s| !s.is_empty()) {
+        return Ok(PathBuf::from(local).join("hsl").join("state"));
     }
-    if let Some(profile) = env::var_os("USERPROFILE").filter(|s| !s.is_empty()) {
+    if let Some(profile) = user_profile.filter(|s| !s.is_empty()) {
         return Ok(PathBuf::from(profile)
             .join(".local")
             .join("state")
@@ -52,6 +57,14 @@ pub fn default_state_dir() -> Result<PathBuf, ServerError> {
     Err(ServerError::InvalidState(
         "neither LOCALAPPDATA nor USERPROFILE environment variable is set",
     ))
+}
+
+/// Resolve the default Windows per-user runtime state directory (`%LOCALAPPDATA%\hsl\state`,
+/// falling back to `%USERPROFILE%\.local\state\hsl`).
+pub fn default_state_dir() -> Result<PathBuf, ServerError> {
+    let local = env::var_os("LOCALAPPDATA");
+    let profile = env::var_os("USERPROFILE");
+    default_state_dir_from_env(local.as_deref(), profile.as_deref())
 }
 
 fn reject_reparse_point(path: &Path) -> Result<(), ServerError> {
@@ -73,7 +86,7 @@ fn reject_reparse_point(path: &Path) -> Result<(), ServerError> {
 }
 
 fn apply_user_only_dacl(path: &Path) -> Result<(), ServerError> {
-    let sddl = user_only_sddl()?;
+    let sddl = user_only_dir_sddl()?;
     let sd = OwnedSd::from_sddl(&sddl)?;
     let mut dacl_present: i32 = 0;
     let mut dacl_defaulted: i32 = 0;

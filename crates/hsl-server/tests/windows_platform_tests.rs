@@ -1,6 +1,9 @@
 #![cfg(windows)]
 
+use std::ffi::OsStr;
 use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hsl_server::IpcListenerBackend;
@@ -9,7 +12,8 @@ use hsl_server::error::ServerError;
 use hsl_server::ipc::{
     IpcRequest, IpcResponse, bind_ipc_listener, read_ipc_msg, send_ipc_request, write_ipc_msg,
 };
-use hsl_server::platform::windows::synthesize_detached_query_reply;
+use hsl_server::platform::windows::process::default_state_dir_from_env;
+use hsl_server::platform::windows::{ensure_secure_state_dir, synthesize_detached_query_reply};
 use hsl_server::pty::{PtyLaunch, PtySession};
 use hsl_server::state::{DaemonLock, RotatingLogger, StatePaths};
 
@@ -216,4 +220,121 @@ async fn windows_conpty_exit_code_reaches_eof_without_external_close() {
         exit_code, 42,
         "interactive shell should return exit code 42"
     );
+}
+
+#[test]
+fn windows_default_state_dir_is_isolated_under_state_subdir() {
+    let local = default_state_dir_from_env(
+        Some(OsStr::new(r"C:\Users\alice\AppData\Local")),
+        Some(OsStr::new(r"C:\Users\alice")),
+    )
+    .expect("resolve with LOCALAPPDATA");
+    assert_eq!(
+        local,
+        PathBuf::from(r"C:\Users\alice\AppData\Local")
+            .join("hsl")
+            .join("state")
+    );
+
+    let fallback = default_state_dir_from_env(None, Some(OsStr::new(r"C:\Users\alice")))
+        .expect("resolve with USERPROFILE fallback");
+    assert_eq!(
+        fallback,
+        PathBuf::from(r"C:\Users\alice")
+            .join(".local")
+            .join("state")
+            .join("hsl")
+    );
+}
+
+#[test]
+fn windows_state_dir_acl_preserves_child_access_and_inheritance() {
+    let root = unique_temp_dir("acl-inherit");
+    let bin_dir = root.join("bin");
+    let conf_file = root.join("server.conf");
+    let state_dir = root.join("state");
+
+    fs::create_dir_all(&bin_dir).expect("create sibling bin dir");
+    fs::write(&conf_file, "listen = 127.0.0.1:49222\r\n").expect("write sibling server.conf");
+    let sibling_cmd = bin_dir.join("probe.cmd");
+    fs::write(&sibling_cmd, "@echo SIBLING_EXEC_OK\r\n").expect("write sibling cmd");
+
+    // 1. Securing `state` must leave sibling files/dirs under `root` completely untouched.
+    let paths = StatePaths::from_dir(state_dir.clone());
+    paths.ensure_dir().expect("ensure secure state dir");
+    assert_eq!(
+        fs::read_to_string(&conf_file).expect("read sibling server.conf"),
+        "listen = 127.0.0.1:49222\r\n"
+    );
+    let sibling_out = Command::new("cmd.exe")
+        .args(["/c", sibling_cmd.to_string_lossy().as_ref()])
+        .output()
+        .expect("execute sibling cmd");
+    assert!(
+        sibling_out.status.success()
+            && String::from_utf8_lossy(&sibling_out.stdout).contains("SIBLING_EXEC_OK"),
+        "sibling cmd execution failed: {sibling_out:?}"
+    );
+
+    // 2. Even when `ensure_secure_state_dir` is applied directly to a directory that ALREADY
+    //    contains child dirs/files (and re-applied), `(OI)(CI)` inheritance keeps existing and
+    //    newly created children readable, writable, and executable without Access Denied.
+    let direct = unique_temp_dir("acl-direct");
+    let existing_sub = direct.join("existing_sub");
+    let existing_file = direct.join("existing.txt");
+    let existing_cmd = existing_sub.join("existing.cmd");
+    fs::create_dir_all(&existing_sub).expect("create existing_sub");
+    fs::write(&existing_file, "before-acl").expect("write existing.txt");
+    fs::write(&existing_cmd, "@echo EXISTING_EXEC_OK\r\n").expect("write existing.cmd");
+
+    ensure_secure_state_dir(&direct).expect("apply protected OICI DACL");
+
+    assert_eq!(
+        fs::read_to_string(&existing_file).expect("read existing.txt after ACL"),
+        "before-acl"
+    );
+    fs::write(&existing_file, "after-acl").expect("rewrite existing.txt after ACL");
+    let existing_entries: Vec<_> = fs::read_dir(&existing_sub)
+        .expect("list existing_sub after ACL")
+        .collect();
+    assert_eq!(existing_entries.len(), 1);
+    let existing_out = Command::new("cmd.exe")
+        .args(["/c", existing_cmd.to_string_lossy().as_ref()])
+        .output()
+        .expect("execute existing.cmd after ACL");
+    assert!(
+        existing_out.status.success()
+            && String::from_utf8_lossy(&existing_out.stdout).contains("EXISTING_EXEC_OK"),
+        "existing cmd execution failed: {existing_out:?}"
+    );
+
+    // Newly created child directory and script inherit access from the protected OICI DACL.
+    let new_sub = direct.join("new_sub");
+    fs::create_dir(&new_sub).expect("create new_sub under secured dir");
+    let new_cmd = new_sub.join("new.cmd");
+    fs::write(&new_cmd, "@echo NEW_EXEC_OK\r\n").expect("write new.cmd under secured dir");
+    let new_out = Command::new("cmd.exe")
+        .args(["/c", new_cmd.to_string_lossy().as_ref()])
+        .output()
+        .expect("execute new.cmd under secured dir");
+    assert!(
+        new_out.status.success()
+            && String::from_utf8_lossy(&new_out.stdout).contains("NEW_EXEC_OK"),
+        "new cmd execution failed: {new_out:?}"
+    );
+
+    // Re-applying ensure_secure_state_dir must stay idempotent and preserve child access.
+    ensure_secure_state_dir(&direct).expect("re-apply protected OICI DACL");
+    assert_eq!(
+        fs::read_to_string(&existing_file).expect("read existing.txt after re-apply"),
+        "after-acl"
+    );
+    assert!(
+        fs::read_to_string(&new_cmd)
+            .expect("read new.cmd after re-apply")
+            .contains("NEW_EXEC_OK")
+    );
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&direct);
 }

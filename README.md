@@ -5,10 +5,10 @@ SSH は切断や IP 変更に弱く、Mosh はターミナル側のスクロー�
 
 | 経路 | クライアント | サーバー | 検証状況 |
 |---|---|---|---|
-| `W→L` | Windows (`hsl.exe`) | Linux (`hsl-server`) | Linux / Windows CI 通過、実機接続・日本語入出力確認済み（`--bootstrap` の Tailscale SSH `SSH_CONNECTION` 渡し有無は再起動後に確認待ち） |
+| `W→L` | Windows (`hsl.exe`) | Linux (`hsl-server`) | Linux / Windows CI・実機確認済み（`hsl <host>` 接続、日本語入出力、`exit 42` 即復帰・`$LASTEXITCODE 42`、Tailscale SSH `SSH_CONNECTION` 渡し、`systemd --user` `kill -KILL` 後 5 秒自動復帰を確認） |
 | `L→L` | Linux (`hsl`) | Linux (`hsl-server`) | Linux CI・実機テスト確認済み |
-| `L→W` | Linux (`hsl`) | Windows (`hsl-server.exe`) | Linux / Windows CI 通過（`sshd` 経由 `CREATE_BREAKAWAY_FROM_JOB`・ファイアウォール含む実機確認待ち） |
-| `W→W` | Windows (`hsl.exe`) | Windows (`hsl-server.exe`) | Windows CI 通過（`exit 42` ConPTY EOF 回帰テスト含む）、Windows 11 実機で接続・日本語入出力（`chcp 932`）・リサイズ・`Ctrl+C` を確認済み（修正後の `exit 42` 再テスト確認待ち） |
+| `L→W` | Linux (`hsl`) | Windows (`hsl-server.exe`) | Linux / Windows CI 通過（`sshd` 経由 `CREATE_BREAKAWAY_FROM_JOB`・Windows ファイアウォール疎通は実機確認待ち） |
+| `W→W` | Windows (`hsl.exe`) | Windows (`hsl-server.exe`) | Windows CI・Windows 11 実機確認済み（PowerShell 5.1、`chcp 932` → `65001` 日本語出力、`exit 42` 即復帰・`chcp 932` / `$LASTEXITCODE 42` 復元、ヘッドレス `conhost.exe` 残留なしを確認；対話 IME 変換のみ未確認） |
 
 | 比較軸 | SSH | Mosh | Eternal Terminal (ET) | `hsl` (Homeostasis Link) |
 |---|---|---|---|---|
@@ -19,7 +19,7 @@ SSH は切断や IP 変更に弱く、Mosh はターミナル側のスクロー�
 | Windows ネイティブ体験 | `ssh.exe` 同梱 | WSL / Cygwin 等が一般的 | WSL 等が一般的 | 〇（`hsl.exe` 単体・`CP_UTF8` 保存/復元・`CF_UNICODETEXT` 直書込） |
 | テレメトリ / 既定待受 | なし / sshd 設定依存 | なし / UDP 高ポート範囲 | なし / TCP 2022 等 | テレメトリ完全ゼロ / 既定 `127.0.0.1:49222` |
 
-> **ステータス**: 初期開発版（`0.2.0`）。基本プロトコル・デーモン管理・再接続・TLS-TCP フォールバック・大容量 OSC 52 転送・Windows バックエンド（ConPTY / Named Pipe / `LockFileEx` / Job Object）・`server.conf` 永続化・自動起動テンプレートは実装および Linux / Windows CI 通過済みです。Windows 11 実機での `exit 42` 再テスト、`L→W` の `sshd` 経由 `CREATE_BREAKAWAY_FROM_JOB`・ファイアウォール、および Tailscale SSH の `SSH_CONNECTION` 渡し有無はリリース後の実機確認待ちです。
+> **ステータス**: 初期開発版（`0.2.1`）。基本プロトコル・デーモン管理・再接続・TLS-TCP フォールバック・大容量 OSC 52 転送・Windows バックエンド（ConPTY / Named Pipe / `LockFileEx` / Job Object）・`server.conf` 永続化・自動起動テンプレートは実装および Linux / Windows CI 通過済みです。実機では `W→L` / `W→W` の接続・日本語出力・`exit 42` 復帰・`systemd --user` 自動復帰・Tailscale SSH `SSH_CONNECTION` 渡しを確認済みです。対話 IME 変換、`L→W` での `sshd` 経由 `CREATE_BREAKAWAY_FROM_JOB`、および Windows ファイアウォール疎通は実機確認待ちです。
 
 ## 主な特徴
 
@@ -115,7 +115,7 @@ hsl-server daemon --listen 0.0.0.0:49222
   # リモート接続用インターフェース IP に限定して待受（例）
   listen = <INTERFACE_IP>:49222
   ```
-- **異常系**: ファイルが存在しない場合は無視して既定動作へ進みます。ファイルが存在し、BOM・不正書式・未知キー・重複キー・不正な `SocketAddr` が含まれる場合は、パスと行番号・理由付きのエラーで停止します。
+- **異常系**: ファイルが存在しない場合は無視して既定動作へ進みます。ファイルが存在し、BOM・不正書式・未知キー・重複キー・不正な `SocketAddr` が含まれる場合は、パスと行番号・理由付きのエラーで停止します。なお、CLI で `--listen` を明示指定した場合は `server.conf` を読み込まずに即座にそのアドレスを使用するため、設定破損・権限不備時でも明示指定での切り分け起動が可能です。
 - **待受アドレス解決の優先順位**:
   1. 明示 CLI `--listen <ADDR:PORT>`
   2. `server.conf` の `listen = <ADDR:PORT>`
@@ -161,7 +161,7 @@ Set-Content -Path "$env:LOCALAPPDATA\hsl\server.conf" -Value "listen = <INTERFAC
 `hsl-server.exe` を `PATH` の通ったディレクトリ（例: `%LOCALAPPDATA%\hsl\bin`）へ配置します。OpenSSH Server（`sshd`）経由でリモートから `hsl` が起動します。
 
 - **既定シェル解決順**: `PATH` 上に `pwsh.exe` が見つかれば最優先、無ければ `powershell.exe` にフォールバックし、UTF-8（コードページ `65001`）で起動します。
-- **状態ディレクトリ・ログ**: `%LOCALAPPDATA%\hsl\`（未設定時は `%USERPROFILE%\.local\state\hsl\`）配下に `daemon.lock`（`LockFileEx`）・`daemon.log` を保持します。ローカル IPC は SDDL で保護された Named Pipe（`\\.\pipe\hsl-<USER_SID>-<hash>`）を使用します。
+- **状態ディレクトリ・ログ**: `%LOCALAPPDATA%\hsl\state\`（未設定時は `%USERPROFILE%\.local\state\hsl\`）配下に `daemon.lock`（`LockFileEx`）・`daemon.log` を保持します（`bin\` や `server.conf` を置く親 `%LOCALAPPDATA%\hsl\` の ACL は変更せず、`state\` のみに `(OI)(CI)` 継承付きの SYSTEM＋自ユーザー限定 DACL を適用します）。ローカル IPC は SDDL で保護された Named Pipe（`\\.\pipe\hsl-<USER_SID>-<hash>`）を使用します。
 - **デーモン起動モード**: `hsl-server.exe daemon` は `CREATE_BREAKAWAY_FROM_JOB` 付きでの切り離し起動を優先試行し、OpenSSH の Job 制約等で拒否された場合は `DETACHED_PROCESS | CREATE_NO_WINDOW` へフォールバックし、起動方式を `daemon.log` に記録します。
 
 外部ホスト（`L→W` 等）から接続する場合は、既定ポート `49222` の UDP（QUIC）および TCP（TLS フォールバック）をファイアウォールで許可してください（以下は管理者 PowerShell での設定例です）。
@@ -261,7 +261,15 @@ hsl-server --shutdown
 hsl-server daemon --listen <INTERFACE_IP>:49222
 ```
 
-起動タイムアウト時は `~/.local/state/hsl/daemon.log` を確認してください。なお、別プロトコルバージョンの旧デーモンが残っている場合も `--shutdown` で停止してから再実行します。
+起動タイムアウト時は `~/.local/state/hsl/daemon.log`（Windows は `%LOCALAPPDATA%\hsl\state\daemon.log`）を確認してください。なお、別プロトコルバージョンの旧デーモンが残っている場合も `--shutdown` で停止してから再実行します。
+
+### Windows `v0.2.0` からのアップグレード時の ACL 復旧
+
+`v0.2.0` の `hsl-server.exe` は `%LOCALAPPDATA%\hsl` 直下の DACL を継承フラグなし（`InheritanceFlags: None`）で上書きしてしまう不具合があり、配下の `bin\`・`server.conf`・スクリプトがアクセス拒否になる場合があります。`v0.2.1` 以降では状態ディレクトリを `%LOCALAPPDATA%\hsl\state\` へ分離し、かつ `(OI)(CI)` 継承フラグ付き DACL に修正しています。`v0.2.0` で影響を受けたディレクトリは、PowerShell で以下を実行して親からの継承 ACL を復旧してから `v0.2.1` を配置してください。
+
+```powershell
+icacls "$env:LOCALAPPDATA\hsl" /reset /T
+```
 
 ## セキュリティ方針・既知の制限
 

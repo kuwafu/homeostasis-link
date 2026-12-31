@@ -11,6 +11,8 @@
     Persist your listen address in `%LOCALAPPDATA%\hsl\server.conf` (UTF-8 without BOM), e.g.:
         listen = <INTERFACE_IP>:49222
     Or pass `-Listen <INTERFACE_IP>:49222` explicitly to override `server.conf`.
+    Runtime state (`daemon.lock`, `daemon.log`) is stored under `%LOCALAPPDATA%\hsl\state`
+    so the parent `%LOCALAPPDATA%\hsl` directory ACL is never modified.
 
 .PARAMETER Uninstall
     Stop (if running) and unregister the scheduled task.
@@ -120,8 +122,10 @@ Register-ScheduledTask `
     -Force | Out-Null
 
 $confPath = Join-Path $env:LOCALAPPDATA "hsl\server.conf"
+$statePath = Join-Path $env:LOCALAPPDATA "hsl\state"
 Write-Host "Registered scheduled task '$TaskName' ($triggerLabel)."
 Write-Host "  Command : `"$resolvedBinary`" $argString"
+Write-Host "  State   : $statePath"
 if ([string]::IsNullOrWhiteSpace($Listen)) {
     Write-Host "  Config  : $confPath (used when present; otherwise 127.0.0.1:49222)"
 }
