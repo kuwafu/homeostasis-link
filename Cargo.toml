@@ -8,7 +8,7 @@ members = [
 
 [workspace.package]
 edition = "2024"
-version = "0.2.0"
+version = "0.2.1"
 license = "MIT"
 description = "Homeostasis Link (hsl): low-latency, resilient remote shell over QUIC with TLS-TCP fallback"
 repository = "https://github.com/kuwafu/homeostasis-link"
