@@ -4,6 +4,7 @@ use std::fs;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hsl_server::IpcListenerBackend;
+use hsl_server::PtyBackend;
 use hsl_server::error::ServerError;
 use hsl_server::ipc::{
     IpcRequest, IpcResponse, bind_ipc_listener, read_ipc_msg, send_ipc_request, write_ipc_msg,
@@ -160,4 +161,59 @@ async fn windows_conpty_spawn_resize_read_and_reap() {
 
     let exit_code = pty.reap_after_eio();
     assert_eq!(exit_code, 0, "cmd.exe /c echo should exit 0");
+}
+
+#[tokio::test]
+async fn windows_conpty_exit_code_reaches_eof_without_external_close() {
+    let pty = PtySession::spawn(&PtyLaunch::LoginShell, 80, 24).expect("spawn ConPTY shell");
+    let io = pty.master_handle();
+    let mut buf = [0u8; 4096];
+    let mut startup = Vec::new();
+
+    // Wait for the interactive shell to emit its initial prompt before sending `exit 42`.
+    let prompt_ready = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let n = PtySession::read(&io, &mut buf).await.expect("conpty read");
+            assert!(n > 0, "shell exited before emitting prompt");
+            startup.extend_from_slice(&buf[..n]);
+            if startup.contains(&b'>') {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        prompt_ready.is_ok(),
+        "timed out waiting for shell prompt; collected={:?}",
+        String::from_utf8_lossy(&startup)
+    );
+
+    // Regression test: do NOT call terminate_and_reap() or ClosePseudoConsole externally.
+    // The ConPTY child-exit watcher must close the pseudo console so read() drains to EOF (Ok(0)).
+    PtySession::write_all(&io, b"exit 42\r\n")
+        .await
+        .expect("write exit 42");
+
+    let mut trailing = Vec::new();
+    let eof_result = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let n = PtySession::read(&io, &mut buf).await.expect("conpty read");
+            if n == 0 {
+                break;
+            }
+            trailing.extend_from_slice(&buf[..n]);
+        }
+    })
+    .await;
+    assert!(
+        eof_result.is_ok(),
+        "timed out waiting for ConPTY EOF after `exit 42`; trailing={:?}",
+        String::from_utf8_lossy(&trailing)
+    );
+
+    let exit_code = pty.reap_after_eof();
+    assert_eq!(
+        exit_code, 42,
+        "interactive shell should return exit code 42"
+    );
 }

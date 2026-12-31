@@ -109,8 +109,19 @@ fn parse_args() -> Result<CommandMode, String> {
             retry_bind,
         })
     } else if is_bootstrap {
+        let explicit = listen_raw
+            .map(|s| {
+                s.parse::<SocketAddr>()
+                    .map_err(|e| format!("invalid --listen address '{s}': {e}"))
+            })
+            .transpose()?;
+        let ssh_conn = env::var("SSH_CONNECTION").ok();
         Ok(CommandMode::Bootstrap {
-            listen: parse_addr(listen_raw)?,
+            listen: hsl_server::daemon::resolve_bootstrap_listen_addr(
+                explicit,
+                DEFAULT_LISTEN_PORT,
+                ssh_conn.as_deref(),
+            ),
             retry_bind,
         })
     } else if list {

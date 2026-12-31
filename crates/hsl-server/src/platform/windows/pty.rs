@@ -20,10 +20,10 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-    GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    SetEvent, UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject,
 };
 
 use crate::error::ServerError;
@@ -64,16 +64,30 @@ impl PlatformPtyIo {
 }
 
 /// Active Windows ConPTY session owning a `KILL_ON_JOB_CLOSE` Job Object, ConPTY handle,
-/// and background drain/write threads that guarantee `ClosePseudoConsole` never deadlocks.
+/// and background watch/drain/write threads that guarantee `ClosePseudoConsole` runs exactly once
+/// on either natural child exit or explicit teardown without deadlocking or dropping trailing output.
 pub struct PlatformPty {
     io: PlatformPtyIo,
-    hpc: Mutex<Option<HPCON>>,
+    hpc: Arc<Mutex<Option<HPCON>>>,
     job: Mutex<Option<OwnedHandle>>,
-    proc_handle: OwnedHandle,
+    proc_handle: Arc<OwnedHandle>,
+    stop_watch_event: Arc<OwnedHandle>,
     in_write: Mutex<Option<Arc<OwnedHandle>>>,
+    watch_thread: Mutex<Option<JoinHandle<()>>>,
     drain_thread: Mutex<Option<JoinHandle<()>>>,
     writer_thread: Mutex<Option<JoinHandle<()>>>,
     reaped: AtomicBool,
+}
+
+fn close_pseudoconsole_once(hpc_slot: &Mutex<Option<HPCON>>) {
+    let mut guard = hpc_slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(hpc) = guard.take() {
+        unsafe {
+            ClosePseudoConsole(hpc);
+        }
+    }
 }
 
 impl PlatformPty {
@@ -111,7 +125,7 @@ impl PlatformPty {
                 return Err(err);
             }
         };
-        let proc_handle = OwnedHandle::from_raw(pi.hProcess)?;
+        let proc_handle = Arc::new(OwnedHandle::from_raw(pi.hProcess)?);
         let _thread_handle = OwnedHandle::from_raw(pi.hThread)?;
 
         let assigned = unsafe { AssignProcessToJobObject(job.raw(), proc_handle.raw()) };
@@ -122,6 +136,17 @@ impl PlatformPty {
             return Err(ServerError::Io(err));
         }
 
+        let stop_watch_raw = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        let stop_watch_event = match OwnedHandle::from_raw(stop_watch_raw) {
+            Ok(ev) => Arc::new(ev),
+            Err(err) => {
+                drop(job);
+                unsafe { ClosePseudoConsole(hpc) };
+                return Err(ServerError::Io(err));
+            }
+        };
+        let hpc_slot = Arc::new(Mutex::new(Some(hpc)));
+
         let (read_tx, read_rx) = mpsc::channel::<Vec<u8>>(PTY_READ_QUEUE_CAP);
         let (write_tx, mut write_rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
         let detached_auto_reply = Arc::new(AtomicBool::new(false));
@@ -129,7 +154,7 @@ impl PlatformPty {
         let writer_handle = Arc::clone(&in_write_shared);
 
         // Dedicated writer OS thread: preserves FIFO order and never blocks Tokio worker threads.
-        let writer_thread = thread::Builder::new()
+        let writer_thread = match thread::Builder::new()
             .name("hsl-conpty-write".to_string())
             .spawn(move || {
                 let handle = writer_handle;
@@ -152,14 +177,20 @@ impl PlatformPty {
                         rest = &rest[written as usize..];
                     }
                 }
-            })
-            .map_err(ServerError::Io)?;
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                drop(job);
+                close_pseudoconsole_once(&hpc_slot);
+                return Err(ServerError::Io(err));
+            }
+        };
 
         // Dedicated reader OS thread: ALWAYS drains `pty_out_read` to EOF even if `read_rx`
         // is dropped, ensuring `ClosePseudoConsole` never deadlocks on a full pipe buffer.
         let auto_reply_flag = Arc::clone(&detached_auto_reply);
         let reply_tx = write_tx.clone();
-        let drain_thread = thread::Builder::new()
+        let drain_thread = match thread::Builder::new()
             .name("hsl-conpty-drain".to_string())
             .spawn(move || {
                 let handle = pty_out_read;
@@ -190,8 +221,52 @@ impl PlatformPty {
                         receiver_open = false;
                     }
                 }
-            })
-            .map_err(ServerError::Io)?;
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                let _ = write_tx.send(None);
+                unsafe {
+                    let _ = CancelIoEx(in_write_shared.raw(), ptr::null());
+                }
+                drop(in_write_shared);
+                drop(job);
+                close_pseudoconsole_once(&hpc_slot);
+                let _ = writer_thread.join();
+                return Err(ServerError::Io(err));
+            }
+        };
+
+        // Dedicated child-exit watcher OS thread: ConPTY keeps `pty_out_read`'s write end open
+        // after the child exits until `ClosePseudoConsole` is called. Closing the ConPTY here
+        // breaks the `read() -> EOF -> reap_after_eof()` deadlock while `drain_thread` continues
+        // draining trailing output until EOF.
+        let watch_proc = Arc::clone(&proc_handle);
+        let watch_stop = Arc::clone(&stop_watch_event);
+        let watch_hpc = Arc::clone(&hpc_slot);
+        let watch_thread = match thread::Builder::new()
+            .name("hsl-conpty-watch".to_string())
+            .spawn(move || {
+                let handles = [watch_proc.raw(), watch_stop.raw()];
+                let rc = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+                if rc == WAIT_OBJECT_0 {
+                    close_pseudoconsole_once(&watch_hpc);
+                }
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                let _ = write_tx.send(None);
+                unsafe {
+                    let _ = CancelIoEx(in_write_shared.raw(), ptr::null());
+                }
+                drop(in_write_shared);
+                drop(job);
+                close_pseudoconsole_once(&hpc_slot);
+                drop(read_rx);
+                let _ = drain_thread.join();
+                let _ = writer_thread.join();
+                return Err(ServerError::Io(err));
+            }
+        };
 
         let io_handle = PlatformPtyIo {
             read_rx: Arc::new(tokio::sync::Mutex::new(read_rx)),
@@ -202,10 +277,12 @@ impl PlatformPty {
 
         Ok(Self {
             io: io_handle,
-            hpc: Mutex::new(Some(hpc)),
+            hpc: hpc_slot,
             job: Mutex::new(Some(job)),
             proc_handle,
+            stop_watch_event,
             in_write: Mutex::new(Some(in_write_shared)),
+            watch_thread: Mutex::new(Some(watch_thread)),
             drain_thread: Mutex::new(Some(drain_thread)),
             writer_thread: Mutex::new(Some(writer_thread)),
             reaped: AtomicBool::new(false),
@@ -285,43 +362,26 @@ impl PlatformPty {
         if self.reaped.swap(true, Ordering::SeqCst) {
             return 0;
         }
+        // Wake watcher thread if it is still waiting; any in-flight `ClosePseudoConsole`
+        // call is serialized by `self.hpc`'s mutex and runs at most once.
+        unsafe {
+            let _ = SetEvent(self.stop_watch_event.raw());
+        }
+
         if allow_natural_grace {
+            // Give a naturally-exiting child time to finish, then close ConPTY before killing
+            // any surviving Job Object descendants so trailing output flushes cleanly.
             let _ =
                 unsafe { WaitForSingleObject(self.proc_handle.raw(), EIO_NATURAL_EXIT_GRACE_MS) };
-        }
-
-        // Signal writer thread to stop and cancel any pending write while holding a live handle ref.
-        let _ = self.io.write_tx.send(None);
-        if let Some(in_write) = self
-            .in_write
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            unsafe {
-                let _ = CancelIoEx(in_write.raw(), ptr::null());
-            }
-            drop(in_write);
-        }
-
-        // Closing the `KILL_ON_JOB_CLOSE` Job Object terminates the entire process tree.
-        let job_opt = self
-            .job
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        drop(job_opt);
-
-        // ClosePseudoConsole while `drain_thread` continues draining `pty_out_read` to EOF.
-        let hpc_opt = self
-            .hpc
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(hpc) = hpc_opt {
-            unsafe {
-                ClosePseudoConsole(hpc);
-            }
+            close_pseudoconsole_once(&self.hpc);
+            self.cancel_input_writer();
+            self.close_job();
+        } else {
+            self.cancel_input_writer();
+            // Closing the `KILL_ON_JOB_CLOSE` Job Object terminates the entire process tree.
+            self.close_job();
+            // ClosePseudoConsole while `drain_thread` continues draining `pty_out_read` to EOF.
+            close_pseudoconsole_once(&self.hpc);
         }
 
         let wait_rc = unsafe { WaitForSingleObject(self.proc_handle.raw(), TEARDOWN_WAIT_MS) };
@@ -337,6 +397,15 @@ impl PlatformPty {
             1
         };
 
+        // Join outside `self.hpc`'s lock so `watch_thread` can never deadlock against teardown.
+        if let Some(handle) = self
+            .watch_thread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = handle.join();
+        }
         if let Some(handle) = self
             .drain_thread
             .lock()
@@ -355,6 +424,31 @@ impl PlatformPty {
         }
 
         exit_code
+    }
+
+    fn cancel_input_writer(&self) {
+        // Signal writer thread to stop and cancel any pending write while holding a live handle ref.
+        let _ = self.io.write_tx.send(None);
+        if let Some(in_write) = self
+            .in_write
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            unsafe {
+                let _ = CancelIoEx(in_write.raw(), ptr::null());
+            }
+            drop(in_write);
+        }
+    }
+
+    fn close_job(&self) {
+        let job_opt = self
+            .job
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(job_opt);
     }
 }
 

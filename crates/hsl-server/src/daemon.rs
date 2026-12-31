@@ -583,6 +583,51 @@ pub fn format_token_hex(token: &hsl_proto::SecretBytes) -> Zeroizing<String> {
     token_hex
 }
 
+/// Parse a non-unspecified, non-multicast server IP from `SSH_CONNECTION`
+/// (3rd whitespace-separated field), canonicalizing IPv4-mapped IPv6 addresses.
+fn parse_ssh_server_ip(ssh_connection: Option<&str>) -> Option<std::net::IpAddr> {
+    ssh_connection
+        .and_then(|s| s.split_whitespace().nth(2))
+        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
+        .filter(|ip| !ip.is_unspecified() && !ip.is_multicast())
+}
+
+/// Choose the listen address for `hsl-server --bootstrap`.
+///
+/// - If `--listen` was explicitly provided (`explicit_listen = Some(...)`), always honor it.
+/// - Otherwise, when invoked over remote SSH with a non-loopback, bindable server IP in
+///   `SSH_CONNECTION` (3rd field, excluding unspecified / loopback / multicast / link-local IPv6),
+///   bind strictly to that single interface IP instead of `0.0.0.0`.
+/// - Otherwise, fall back to loopback `127.0.0.1:<default_port>`.
+pub fn resolve_bootstrap_listen_addr(
+    explicit_listen: Option<SocketAddr>,
+    default_port: u16,
+    ssh_connection: Option<&str>,
+) -> SocketAddr {
+    if let Some(addr) = explicit_listen {
+        return addr;
+    }
+    if let Some(ip) = parse_ssh_server_ip(ssh_connection).filter(|ip| {
+        if ip.is_loopback() {
+            return false;
+        }
+        // Scope-less link-local IPv6 addresses (`fe80::/10`) cannot be bound without scope_id.
+        if let std::net::IpAddr::V6(v6) = ip
+            && v6.is_unicast_link_local()
+        {
+            return false;
+        }
+        true
+    }) {
+        return SocketAddr::new(ip, default_port);
+    }
+    SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        default_port,
+    )
+}
+
 /// Rewrite an unspecified listen address (`0.0.0.0` / `::`) returned by the daemon using
 /// `SSH_CONNECTION`'s server IP (3rd whitespace-separated field) when available and compatible.
 pub fn resolve_bootstrap_addr(addr_str: &str, ssh_connection: Option<&str>) -> String {
@@ -592,11 +637,8 @@ pub fn resolve_bootstrap_addr(addr_str: &str, ssh_connection: Option<&str>) -> S
     if !addr.ip().is_unspecified() {
         return addr_str.to_string();
     }
-    if let Some(ssh_ip) = ssh_connection
-        .and_then(|s| s.split_whitespace().nth(2))
-        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
-        .map(|ip| ip.to_canonical())
-        .filter(|ip| !ip.is_unspecified() && !(addr.is_ipv4() && ip.is_ipv6()))
+    if let Some(ssh_ip) =
+        parse_ssh_server_ip(ssh_connection).filter(|ip| !(addr.is_ipv4() && ip.is_ipv6()))
     {
         return SocketAddr::new(ssh_ip, addr.port()).to_string();
     }

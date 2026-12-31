@@ -510,4 +510,75 @@ mod final_audit_regression_tests {
             "0.0.0.0:49222"
         );
     }
+
+    #[test]
+    fn bootstrap_listen_addr_uses_ssh_interface_ip_without_wildcard() {
+        use hsl_server::daemon::resolve_bootstrap_listen_addr;
+        use std::net::SocketAddr;
+
+        let loopback: SocketAddr = "127.0.0.1:49222".parse().unwrap();
+
+        // Explicit --listen always wins over SSH_CONNECTION.
+        let explicit: SocketAddr = "192.168.1.10:50000".parse().unwrap();
+        assert_eq!(
+            resolve_bootstrap_listen_addr(
+                Some(explicit),
+                49222,
+                Some("100.64.0.1 55555 100.64.0.2 22")
+            ),
+            explicit
+        );
+
+        // Remote IPv4 SSH_CONNECTION binds strictly to the server interface IP (never 0.0.0.0).
+        assert_eq!(
+            resolve_bootstrap_listen_addr(None, 49222, Some("100.64.0.1 55555 100.64.0.2 22")),
+            "100.64.0.2:49222".parse::<SocketAddr>().unwrap()
+        );
+        // IPv4-mapped IPv6 is canonicalized to IPv4.
+        assert_eq!(
+            resolve_bootstrap_listen_addr(
+                None,
+                49222,
+                Some("::ffff:100.64.0.1 55555 ::ffff:100.64.0.2 22")
+            ),
+            "100.64.0.2:49222".parse::<SocketAddr>().unwrap()
+        );
+        // Global / ULA IPv6 binds to that specific IPv6 address.
+        assert_eq!(
+            resolve_bootstrap_listen_addr(None, 49222, Some("fd7a::1 55555 fd7a::2 22")),
+            "[fd7a::2]:49222".parse::<SocketAddr>().unwrap()
+        );
+
+        // Loopback, unspecified, multicast, scope-less link-local IPv6, missing, or malformed
+        // SSH_CONNECTION all fall back safely to 127.0.0.1:<port>.
+        assert_eq!(
+            resolve_bootstrap_listen_addr(None, 49222, Some("127.0.0.1 55555 127.0.0.1 22")),
+            loopback
+        );
+        assert_eq!(
+            resolve_bootstrap_listen_addr(None, 49222, Some("::1 55555 ::1 22")),
+            loopback
+        );
+        assert_eq!(
+            resolve_bootstrap_listen_addr(None, 49222, Some("100.64.0.1 55555 0.0.0.0 22")),
+            loopback
+        );
+        assert_eq!(
+            resolve_bootstrap_listen_addr(None, 49222, Some("fd7a::1 55555 :: 22")),
+            loopback
+        );
+        assert_eq!(
+            resolve_bootstrap_listen_addr(None, 49222, Some("fe80::1 55555 fe80::2 22")),
+            loopback
+        );
+        assert_eq!(
+            resolve_bootstrap_listen_addr(None, 49222, Some("100.64.0.1 55555 224.0.0.1 22")),
+            loopback
+        );
+        assert_eq!(resolve_bootstrap_listen_addr(None, 49222, None), loopback);
+        assert_eq!(
+            resolve_bootstrap_listen_addr(None, 49222, Some("not-a-valid-ssh-connection")),
+            loopback
+        );
+    }
 }
